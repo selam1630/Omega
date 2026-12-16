@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import chromadb
 from openai import OpenAI
 import lib_llm_ext
-from config import config_get_by_key
 
 CHROMA_DB_PATH = os.environ.get("CHROMA_DB_PATH", "./chroma_db")
 FRAME_SKETCH_COLLECTION_BASE = os.environ.get("FRAME_SKETCH_COLLECTION", "cfv2_frame_sketches")
@@ -133,6 +132,18 @@ def _strip_outer_quotes(x: Any) -> str:
     return s
 
 
+def _unquote_sexpr(value: Any) -> str:
+    """Decode a quoted MeTTa/Python bridge string, including escaped quotes."""
+    text = str(value or "").strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            import json
+            return str(json.loads(text))
+        except (TypeError, ValueError):
+            return _strip_outer_quotes(text).replace('\\"', '"').replace('\\\\', '\\')
+    return text
+
+
 def _compact(x: Any, limit: int = 900) -> str:
     s = _strip_outer_quotes(x)
     s = re.sub(r"\s+", " ", s).strip()
@@ -185,12 +196,77 @@ def _parse_frame_sketches(compact_frames_repr: str) -> list[dict[str, Any]]:
             "parentID": _sym(_first_field(expr, ["parentID", "parent-frameID"], "")),
             "status": _sym(_first_field(expr, ["status"], "")),
             "priority": _float(_first_field(expr, ["priority"], "0.0")),
+            "goal": _compact(_first_field(
+                expr, ["goal", "deliverable", "deliverables"], ""), 900),
             "deliverable": _compact(_first_field(expr, ["deliverable", "deliverables"], ""), 900),
             "results": _compact(_first_field(expr, ["results"], ""), 900),
             "source": _sym(_first_field(expr, ["source"], "")),
             "mode": _sym(_first_field(expr, ["mode", "frame-mode"], "")),
+            "dependencies": _first_field(expr, ["dependencies"], "()"),
+            "goalID": _sym(_first_field(expr, ["goalID", "goal-id"], ""), default=""),
+            "intent": _sym(_first_field(expr, ["intent"], ""), default=""),
+            "outcome": _compact(_first_field(expr, ["outcome"], ""), 900),
+            "scope": _compact(_first_field(expr, ["scope"], ""), 900),
+            "entities": _first_field(expr, ["entities"], "()"),
+            "projectID": _sym(_first_field(expr, ["projectID", "project-id"], ""), default=""),
+            "parentGoalID": _sym(_first_field(expr, ["parentGoalID", "parent-goalID"], ""), default=""),
+            "continuationOfGoalID": _sym(
+                _first_field(expr, ["continuationOfGoalID", "continuation-of-goalID"], ""),
+                default="",
+            ),
         })
+
+    # Persistent frames keep their structured Goal in the goal namespace. The
+    # MeTTa caller passes that Goal atom beside its Frame atom for indexing.
+    goal_by_frame: dict[str, dict[str, Any]] = {}
+    for expr in _find_exprs_with_head(str(compact_frames_repr), "Goal"):
+        frame_id = _sym(_first_field(expr, ["frameID"], ""), default="")
+        if not frame_id:
+            continue
+        goal_by_frame[frame_id] = {
+            "goalID": _sym(_first_field(expr, ["goalID", "goal-id"], ""), default=""),
+            "intent": _sym(_first_field(expr, ["intent"], ""), default=""),
+            "outcome": _compact(_first_field(expr, ["outcome"], ""), 900),
+            "scope": _compact(_first_field(expr, ["scope"], ""), 900),
+            "entities": _first_field(expr, ["entities"], "()"),
+            "projectID": _sym(_first_field(expr, ["projectID", "project-id"], ""), default=""),
+            "parentGoalID": _sym(_first_field(expr, ["parentGoalID", "parent-goalID"], ""), default=""),
+            "continuationOfGoalID": _sym(
+                _first_field(expr, ["continuationOfGoalID", "continuation-of-goalID"], ""),
+                default="",
+            ),
+            "dependencies": _first_field(expr, ["dependencies"], "()"),
+        }
+    for expr in _find_exprs_with_head(str(compact_frames_repr), "GoalSpec"):
+        frame_id = _sym(_first_field(expr, ["frameID"], ""), default="")
+        if frame_id:
+            goal_by_frame[frame_id] = _parse_goal_spec(expr)
+
+    for frame in frames:
+        frame.update({key: value for key, value in goal_by_frame.get(frame["frameID"], {}).items() if value})
     return frames
+
+
+def cfv2_extract_goal_baseline(message_repr: str, workspace_repr: str = "", channel_repr: str = "") -> str:
+    """MeTTa bridge for deterministic, message-local goal extraction."""
+    message = _unquote_sexpr(message_repr)
+    workspace = _strip_outer_quotes(workspace_repr)
+    channel = _strip_outer_quotes(channel_repr)
+    return _goal_spec_to_sexpr(_extract_goal_baseline(message, workspace, channel))
+
+
+def _goal_spec_to_sexpr(spec: dict[str, Any]) -> str:
+    return (
+        "(GoalSpec "
+        f"(intent {spec['intent']}) "
+        f"(outcome {_quote(spec['outcome'])}) "
+        f"(scope {_quote(spec['scope'])}) "
+        f"(entities ({' '.join(_quote(entity) for entity in spec['entities'])})) "
+        f"(projectID {_quote(spec['projectID'])}) "
+        f"(parentGoalID {spec['parentGoalID'] or '()'}) "
+        f"(continuationOfGoalID {spec['continuationOfGoalID'] or '()'}) "
+        f"(dependencies ({' '.join(spec['dependencies'])})))"
+    )
 
 
 def _frame_document(frame: dict[str, Any]) -> str:
@@ -202,6 +278,15 @@ def _frame_document(frame: dict[str, Any]) -> str:
         f"(status {frame['status']}) "
         f"(priority {frame['priority']}) "
         f"(deliverable {frame['deliverable']}) "
+        f"(intent {frame['intent']}) "
+        f"(outcome {_quote(frame['outcome'])}) "
+        f"(scope {_quote(frame['scope'])}) "
+        f"(entities {frame['entities']}) "
+        f"(projectID {frame['projectID']}) "
+        f"(goalID {frame['goalID']}) "
+        f"(parentGoalID {frame['parentGoalID']}) "
+        f"(continuationOfGoalID {frame['continuationOfGoalID']}) "
+        f"(dependencies {frame['dependencies']}) "
         f"(results {frame['results']}))"
     )
 
@@ -214,8 +299,83 @@ def _frame_metadata(frame: dict[str, Any], provider: str, content_hash: str) -> 
         "priority": float(frame["priority"]),
         "source": frame["source"],
         "mode": frame["mode"],
+        "goalID": frame["goalID"],
+        "intent": frame["intent"],
+        "outcome": frame["outcome"],
+        "scope": frame["scope"],
+        "entities": frame["entities"],
+        "projectID": frame["projectID"],
+        "parentGoalID": frame["parentGoalID"],
+        "continuationOfGoalID": frame["continuationOfGoalID"],
+        "dependencies": frame["dependencies"],
         "embeddingProvider": provider,
         "contentHash": content_hash,
+    }
+
+
+def _extract_goal_baseline(message: str, workspace: str = "", channel: str = "") -> dict[str, Any]:
+    """Create a deterministic goal spec from message-local evidence only.
+
+    This intentionally does not infer parent, continuation, or dependency IDs;
+    those fields are decisions/arguments owned by the composer.
+    """
+    text = _compact(message, 900)
+    lowered = text.casefold()
+    if re.search(r"\b(fix|debug|error|bug|fail|traceback|exception)\b", lowered):
+        intent = "debug"
+    elif re.search(r"\b(implement|build|create|add|develop|write|make)\b", lowered):
+        intent = "implement"
+    elif re.search(r"\b(update|change|edit|modify|refactor|replace)\b", lowered):
+        intent = "modify"
+    elif re.search(r"\b(what|why|how|when|where|who|which|explain|tell me)\b", lowered):
+        intent = "question"
+    else:
+        intent = "Unspecified"
+
+    urls = re.findall(r"https?://[^\s<>\"']+", text)
+    paths = re.findall(r"(?<![:/])(?:~?/|\.\.?/)[A-Za-z0-9_./@+-]+", text)
+    codes = re.findall(r"\b(?:[A-Z][A-Z0-9_]{2,}|\d{3,})\b", text)
+    explicit_ids = re.findall(r"\b(?:Frame|Goal)-[A-Za-z0-9_.:-]+\b", text)
+    entities = list(dict.fromkeys(urls + paths + explicit_ids + codes))
+    entities = entities[:32]
+
+    inferred_scope = ""
+    inferred_project = ""
+    scope_entity = next(iter(urls or paths), "")
+    if scope_entity:
+        parsed = urlparse(scope_entity if "?" not in scope_entity else "")
+        if parsed.scheme and parsed.netloc:
+            inferred_scope = parsed.netloc
+            inferred_project = parsed.netloc
+        else:
+            path_parts = scope_entity.rstrip("/").split("/")
+            if scope_entity.startswith("./") and len(path_parts) > 1:
+                inferred_scope = "./" + path_parts[1]
+                inferred_project = path_parts[1]
+            elif scope_entity.startswith("../") and len(path_parts) > 1:
+                inferred_scope = "../" + path_parts[1]
+                inferred_project = path_parts[1]
+            elif scope_entity.startswith("/") and len([part for part in path_parts if part]) > 1:
+                first_directory = next(part for part in path_parts if part)
+                inferred_scope = "/" + first_directory
+                inferred_project = first_directory
+            elif scope_entity.startswith("~/") and len(path_parts) > 1:
+                inferred_scope = "~/" + path_parts[1]
+                inferred_project = path_parts[1]
+            elif len(path_parts) > 1:
+                inferred_scope = inferred_project = path_parts[0]
+    scope = inferred_scope or channel or workspace or ""
+    project_id = inferred_project or ""
+
+    return {
+        "intent": intent,
+        "outcome": text,
+        "scope": scope,
+        "entities": entities,
+        "projectID": project_id,
+        "parentGoalID": "",
+        "continuationOfGoalID": "",
+        "dependencies": [],
     }
 
 
@@ -384,8 +544,57 @@ def _search_top_k(query_frame: dict[str, Any], query_embedding: list[float], pro
     return hits
 
 
+def _search_explicit_goal_targets(query_frame: dict[str, Any], provider: str) -> list[dict[str, Any]]:
+    """Fetch explicitly referenced frames independently of embedding rank."""
+    frame_ids = {
+        _known_frame_id(query_frame.get("parentID")),
+        _known_frame_id(query_frame.get("parentFrameID")),
+        *_dependency_ids(query_frame.get("dependencies", "")),
+    }
+    goal_ids = {
+        _known_frame_id(query_frame.get("parentGoalID")),
+        _known_frame_id(query_frame.get("continuationOfGoalID")),
+        *_dependency_ids(query_frame.get("dependencies", "")),
+    }
+    frame_ids.discard("")
+    goal_ids.discard("")
+    if not frame_ids and not goal_ids:
+        return []
+    collection = _get_collection(provider)
+    own_id = _known_frame_id(query_frame.get("frameID"))
+    hits_by_id: dict[str, dict[str, Any]] = {}
+
+    def add_records(records: dict[str, Any]) -> None:
+        for frame_id, document, metadata in zip(
+            records.get("ids", []) or [],
+            records.get("documents", []) or [],
+            records.get("metadatas", []) or [],
+        ):
+            if frame_id == own_id:
+                continue
+            hits_by_id[str(frame_id)] = {
+                "frameID": str(frame_id),
+                "document": document or "",
+                "metadata": metadata or {},
+                "distance": 0.0,
+            }
+
+    if frame_ids:
+        try:
+            add_records(collection.get(ids=sorted(frame_ids), include=["documents", "metadatas"]))
+        except Exception:
+            pass
+    for goal_id in sorted(goal_ids):
+        try:
+            add_records(collection.get(
+                where={"goalID": goal_id}, include=["documents", "metadatas"]))
+        except Exception:
+            continue
+    return list(hits_by_id.values())
+
+
 # -----------------------------------------------------------------------------
-# Classifier
+# Symbolic frame relation rules
 # -----------------------------------------------------------------------------
 
 def _parse_relation_classes(relation_classes_repr: str) -> list[str]:
@@ -395,139 +604,400 @@ def _parse_relation_classes(relation_classes_repr: str) -> list[str]:
     return list(dict.fromkeys(classes)) if classes else ["RelatedButSeparate", "Unrelated"]
 
 
-def _call_selected_llm(content: str, max_tokens: int, reasoning_mode: str) -> str:
-    import providers
-
-    # Classification is an internal result, not a user-facing send operation.
-    tools = providers.getTools([
-        ("frame_relations", "Return the relation classification as JSON", ["json"]),
-    ])
-    request = providers.llmRequest(
-        providers.llmRequestMessage("system", "Classify frame relations and return JSON using frame_relations."),
-        [providers.llmRequestMessage("user", content)],
-        max_tokens, reasoning_mode, tools,
-    )
-    response = providers.llmProviderChat(request)
-    if response.is_error():
-        raise RuntimeError(f"Frame relation classification failed: {response.error}")
-    for call in response.calls:
-        if call.name == "frame_relations" and not call.is_error():
-            return str(call.arguments["json"])
-    raise RuntimeError("Frame relation classifier did not return a valid frame_relations call")
+def _normalized_goal_text(value: Any) -> str:
+    """Normalize goal text for exact, deterministic duplicate checks."""
+    return " ".join(re.findall(r"[a-z0-9]+", _compact(value, 900).casefold()))
 
 
-def _call_classifier_llm(payload: dict[str, Any]) -> dict[str, Any]:
-    system_prompt = """
-You classify the relationship between one query frame and each candidate frame.
-The purpose is to compose these frames in order to create a more sound and coherent
-context-frame.
+def _known_frame_id(value: Any) -> str:
+    """Return an ID only when the frame actually has one recorded."""
+    frame_id = _sym(value, default="")
+    return "" if frame_id in {"", "UNKNOWN", "()"} else frame_id
 
-Return only valid JSON with this schema:
-{
-  "relations": [
-    {
-      "frameID1": "query frame id",
-      "frameID2": "candidate frame id",
-      "class": "one allowed relation class",
-      "reason": "short reason",
-      "confidence": 0.0
+
+def _candidate_frame_fields(hit: dict[str, Any]) -> dict[str, str]:
+    """Read the structural fields needed by the symbolic rules."""
+    document = str(hit.get("document") or "")
+    metadata = hit.get("metadata") or {}
+    return {
+        "frameID": _known_frame_id(hit.get("frameID")),
+        "parentID": _known_frame_id(metadata.get("parentID") or _first_field(
+            document, ["parentID", "parent-frameID"], "")),
+        "status": _sym(metadata.get("status"), default=""),
+        "mode": _sym(metadata.get("mode"), default=""),
+        "source": _sym(metadata.get("source"), default=""),
+        "goal": _compact(_first_field(
+            document, ["goal", "deliverable", "deliverables"], ""), 900),
+        "deliverable": _compact(_first_field(
+            document, ["deliverable", "deliverables"], ""), 900),
+        "goalID": _known_frame_id(metadata.get("goalID") or _first_field(document, ["goalID", "goal-id"], "")),
+        "intent": _sym(metadata.get("intent") or _first_field(document, ["intent"], ""), default=""),
+        "outcome": _compact(metadata.get("outcome") or _first_field(document, ["outcome"], ""), 900),
+        "scope": _compact(metadata.get("scope") or _first_field(document, ["scope"], ""), 900),
+        "entities": metadata.get("entities") or _first_field(document, ["entities"], "()"),
+        "projectID": _known_frame_id(metadata.get("projectID") or _first_field(document, ["projectID", "project-id"], "")),
+        "parentGoalID": _known_frame_id(metadata.get("parentGoalID") or _first_field(document, ["parentGoalID", "parent-goalID"], "")),
+        "continuationOfGoalID": _known_frame_id(
+            metadata.get("continuationOfGoalID") or _first_field(document, ["continuationOfGoalID"], "")),
+        "dependencies": metadata.get(
+            "dependencies", _first_field(document, ["dependencies"], "()")),
     }
-  ]
-}
 
-Rules:
-- Use only the allowed relation classes.
-- frameID1 must be the query frame ID.
-- frameID2 must be one of the candidate frame IDs.
-- Confidence must be between 0 and 1.
-- Be conservative.
-- If related but unsafe to merge/compose, use RelatedButSeparate if available.
-- If unrelated, do not include them in your answer.
-- Do not invent frame IDs.
-- Do not output markdown.
-""".strip()
 
-    user_text = json.dumps(payload, ensure_ascii=False)
-    content = (
-        f"{system_prompt}"
-        "\n\n"
-        f"{user_text}"
-    )
-    max_tokens = max(
-        1,
-        int(config_get_by_key("maxOutputToken", 6000)),
-    )
-    reasoning_mode = str(
-        config_get_by_key("reasoningMode", "medium")
-    )
-    raw = _call_selected_llm(content, max_tokens, reasoning_mode).strip()
+def cfv2_update_goal_spec(frame_id_repr: str, spec_repr: str, embedding_provider_repr: str = "Local") -> str:
+    """Normalize a structured spec and return its S-expression for MeTTa storage."""
+    frame_id = _known_frame_id(frame_id_repr)
+    if not frame_id:
+        return "(GoalSpecUpdate InvalidFrameID ())"
+    spec = _parse_goal_spec(_unquote_sexpr(spec_repr))
+    if not spec["intent"] or spec["intent"].casefold() in {"unknown", "unspecified"}:
+        return "(GoalSpecUpdate InvalidIntent ())"
+    if not spec["outcome"]:
+        return "(GoalSpecUpdate MissingOutcome ())"
+    if len(spec["outcome"]) > 900 or len(spec["scope"]) > 400:
+        return "(GoalSpecUpdate FieldTooLong ())"
+    if spec["dependencies"]:
+        cycle_check = _goal_dependency_cycle(frame_id, spec["dependencies"], _provider_name(embedding_provider_repr))
+        if cycle_check is None:
+            return "(GoalSpecUpdate DependencyCheckUnavailable ())"
+        if cycle_check:
+            return "(GoalSpecUpdate DependencyCycle ())"
+    return _goal_spec_to_sexpr(spec)
 
+
+def _goal_dependency_cycle(frame_id: str, proposed_dependencies: list[str], provider: str) -> bool | None:
+    """Check whether new dependency edges would create a cycle in indexed goals."""
     try:
-        return json.loads(raw)
+        collection = _get_collection(provider)
+        records = collection.get(include=["metadatas"])
     except Exception:
-        match = re.search(r"\{.*\}", raw, flags=re.S)
-        return json.loads(match.group(0)) if match else {"relations": []}
+        return None
+
+    metadata_by_frame = {
+        str(fid): meta or {}
+        for fid, meta in zip(records.get("ids", []) or [], records.get("metadatas", []) or [])
+    }
+    own_metadata = metadata_by_frame.get(frame_id)
+    if own_metadata is None:
+        return None
+    own_goal_id = _known_frame_id(own_metadata.get("goalID"))
+    targets = {frame_id}
+    if own_goal_id:
+        targets.add(own_goal_id)
+
+    edges: dict[str, set[str]] = {}
+    for candidate_frame_id, metadata in metadata_by_frame.items():
+        dependencies = _dependency_ids(metadata.get("dependencies", ""))
+        goal_id = _known_frame_id(metadata.get("goalID"))
+        edges[candidate_frame_id] = dependencies
+        if goal_id:
+            edges[goal_id] = dependencies
+
+    visited: set[str] = set()
+    pending = list(proposed_dependencies)
+    while pending:
+        dependency = pending.pop()
+        if dependency in targets:
+            return True
+        if dependency in visited:
+            continue
+        visited.add(dependency)
+        pending.extend(edges.get(dependency, ()))
+    return False
+
+
+def cfv2_validate_subgoal_spec(spec_repr: str) -> str:
+    """Validate an explicit child-goal spec before MeTTa creates its frame."""
+    spec = _parse_goal_spec(_unquote_sexpr(spec_repr))
+    if not spec["parentGoalID"]:
+        return "(GoalSpecUpdate MissingParentGoalID ())"
+    if not spec["intent"] or spec["intent"].casefold() in {"unknown", "unspecified"}:
+        return "(GoalSpecUpdate InvalidIntent ())"
+    if not spec["outcome"]:
+        return "(GoalSpecUpdate MissingOutcome ())"
+    if not (spec["scope"] or spec["entities"] or spec["projectID"]):
+        return "(GoalSpecUpdate MissingSubgoalAnchor ())"
+    if len(spec["outcome"]) > 900 or len(spec["scope"]) > 400:
+        return "(GoalSpecUpdate FieldTooLong ())"
+    return _goal_spec_to_sexpr(spec)
+
+
+def cfv2_validate_goal_spec(spec_repr: str) -> str:
+    """Validate local structured fields for an autonomous goal frame."""
+    spec = _parse_goal_spec(_unquote_sexpr(spec_repr))
+    if not spec["intent"] or spec["intent"].casefold() in {"unknown", "unspecified"}:
+        return "(GoalSpecUpdate InvalidIntent ())"
+    if not spec["outcome"]:
+        return "(GoalSpecUpdate MissingOutcome ())"
+    if not (spec["scope"] or spec["entities"] or spec["projectID"]):
+        return "(GoalSpecUpdate MissingGoalAnchor ())"
+    if len(spec["outcome"]) > 900 or len(spec["scope"]) > 400:
+        return "(GoalSpecUpdate FieldTooLong ())"
+    return _goal_spec_to_sexpr(spec)
+
+
+def _parse_goal_spec(spec_repr: str) -> dict[str, Any]:
+    exprs = _find_exprs_with_head(str(spec_repr), "GoalSpec")
+    expr = exprs[0] if exprs else str(spec_repr)
+    entities_expr = _first_field(expr, ["entities"], "()")
+    entities = re.findall(r'"((?:[^"\\]|\\.)*)"|([A-Za-z0-9_.:/@+-]+)', entities_expr)
+    entity_values = [quoted or atom for quoted, atom in entities if (quoted or atom) not in {"entities"}]
+    dependencies_expr = _first_field(expr, ["dependencies"], "()")
+    return {
+        "intent": _sym(_first_field(expr, ["intent"], ""), default=""),
+        "outcome": _compact(_first_field(expr, ["outcome"], ""), 901),
+        "scope": _compact(_first_field(expr, ["scope"], ""), 401),
+        "entities": list(dict.fromkeys(entity_values))[:32],
+        "projectID": _sym(_first_field(expr, ["projectID"], ""), default=""),
+        "parentGoalID": _known_frame_id(_first_field(expr, ["parentGoalID"], "")),
+        "continuationOfGoalID": _known_frame_id(_first_field(expr, ["continuationOfGoalID"], "")),
+        "dependencies": sorted(_dependency_ids(dependencies_expr)),
+    }
+
+
+def _structured_goal_present(goal: dict[str, Any]) -> bool:
+    """Whether a goal carries decision-ready fields beyond its free-text description."""
+    return any((
+        goal.get("intent") and str(goal["intent"]).lower() not in {"unknown", "unspecified"},
+        goal.get("scope"),
+        goal.get("entities") not in (None, "", "()", "[]"),
+        goal.get("projectID"),
+        goal.get("parentGoalID"),
+        goal.get("continuationOfGoalID"),
+        _dependency_ids(goal.get("dependencies", "")),
+    ))
+
+
+def _structured_spec_matches(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Compare semantic goal fields, not phrasing, when both specs are complete."""
+    if not _structured_spec_complete(left) or not _structured_spec_complete(right):
+        return False
+    if str(left.get("intent", "")).casefold() != str(right.get("intent", "")).casefold():
+        return False
+    if _normalized_goal_text(left.get("outcome")) != _normalized_goal_text(right.get("outcome")):
+        return False
+    if _normalized_goal_text(left.get("scope")) != _normalized_goal_text(right.get("scope")):
+        return False
+    left_entities, right_entities = _entity_keys(left.get("entities")), _entity_keys(right.get("entities"))
+    if left_entities and right_entities and left_entities != right_entities:
+        return False
+    left_project, right_project = left.get("projectID", ""), right.get("projectID", "")
+    if left_project and right_project and left_project != right_project:
+        return False
+    left_scope, right_scope = _normalized_goal_text(left.get("scope")), _normalized_goal_text(right.get("scope"))
+    if left_scope and right_scope and left_scope != right_scope:
+        return False
+    return True
+
+
+def _entity_keys(value: Any) -> set[str]:
+    if isinstance(value, (list, tuple, set)):
+        values = value
+    else:
+        values = re.findall(r"[A-Za-z0-9_.:-]+", str(value or ""))
+    return {str(item).casefold() for item in values if str(item).casefold() not in {"entities"}}
+
+
+def _symbolic_relation(query: dict[str, Any], candidate: dict[str, Any]) -> tuple[str, str] | None:
+    """Apply frame algebra conservatively, from explicit links to full specs.
+
+    Evidence and effects:
+    * DuplicateOf: matching intent/outcome and compatible explicit anchors,
+      with an active candidate of the same source and mode; MeTTa reuses it.
+    * SubgoalOf / ParentOf: explicit parent-goal/frame IDs; that action creates
+      a child and records the edge. Text overlap alone never creates a subgoal.
+    * DependsOn / Blocks: explicit frame IDs in structured dependency fields;
+      both remain separate frames and retain a graph edge.
+    * ContinuationOf: explicit continuation goal ID, or a fully specified,
+      anchored matching goal; MeTTa reuses only active candidates.
+    * RelatedButSeparate: explicit shared project/parent, or identical wording
+      without enough structured evidence; MeTTa creates a separate frame and
+      keeps the relation edge.
+    * No sufficient structured evidence: no relation is emitted; MeTTa creates
+      a separate frame. Embedding matches alone never authorize a mutation.
+    """
+    query_goal = _normalized_goal_text(query.get("goal") or query.get("deliverable", ""))
+    candidate_goal = _normalized_goal_text(candidate.get("goal") or candidate.get("deliverable", ""))
+    query_mode = str(query.get("mode", "")).lower()
+    candidate_mode = str(candidate.get("mode", "")).lower()
+    same_mode = (
+        query_mode == candidate_mode
+        if query_mode or candidate_mode
+        else True
+    )
+    same_source = (
+        str(query.get("source", "")).lower() == str(candidate.get("source", "")).lower()
+    )
+    active_candidate = str(candidate.get("status", "")).lower() in {
+        "active", "focused", "suspended", "blocked"
+    }
+
+    query_id = _known_frame_id(query.get("frameID"))
+    candidate_id = _known_frame_id(candidate.get("frameID"))
+    query_parent = _known_frame_id(query.get("parentID"))
+    candidate_parent = _known_frame_id(candidate.get("parentID"))
+    query_dependencies = _dependency_ids(query.get("dependencies", ""))
+    candidate_dependencies = _dependency_ids(candidate.get("dependencies", ""))
+    query_goal_id = _known_frame_id(query.get("goalID"))
+    candidate_goal_id = _known_frame_id(candidate.get("goalID"))
+
+    # Explicit dependency edges are stronger evidence than lexical similarity.
+    # They are represented as frame IDs in the Goal/Frame dependency field.
+    if candidate_id and candidate_id in query_dependencies:
+        return "DependsOn", "The query goal explicitly depends on this frame."
+    if candidate_goal_id and candidate_goal_id in query_dependencies:
+        return "DependsOn", "The query goal explicitly depends on this goal."
+    if query_id and query_id in candidate_dependencies:
+        return "Blocks", "The candidate goal explicitly depends on the query frame."
+    if query_goal_id and query_goal_id in candidate_dependencies:
+        return "Blocks", "The candidate goal explicitly depends on the query goal."
+
+    if _known_frame_id(query.get("parentGoalID")) == candidate_goal_id and candidate_goal_id:
+        if not _subgoal_spec_is_admissible(query, candidate):
+            return "RelatedButSeparate", "The parent is explicit, but the child goal lacks compatible scope/anchor evidence."
+        if not active_candidate:
+            return "RelatedButSeparate", "The explicitly named parent is not active for new subgoals."
+        return "SubgoalOf", "The query explicitly names this active goal as its parent."
+    if _known_frame_id(query.get("parentGoalID")) == candidate_id and candidate_id:
+        if not _subgoal_spec_is_admissible(query, candidate):
+            return "RelatedButSeparate", "The parent frame is explicit, but child evidence is incomplete or incompatible."
+        if not active_candidate:
+            return "RelatedButSeparate", "The explicitly named parent frame is not active for new subgoals."
+        return "SubgoalOf", "The query explicitly names this active frame as its parent."
+    if _known_frame_id(query.get("continuationOfGoalID")) == candidate_goal_id and candidate_goal_id:
+        if str(candidate.get("status", "")).casefold() == "completed":
+            return "FollowUp", "The explicitly continued goal is completed; preserve it and create a linked follow-up."
+        if active_candidate and same_mode and same_source and _structured_spec_complete(query):
+            return "ContinuationOf", "The query explicitly continues this active goal ID."
+        return "RelatedButSeparate", "The continuation target is not eligible for in-place reuse."
+    if query_goal_id and query_goal_id == candidate_goal_id:
+        if candidate.get("status", "").lower() == "completed":
+            return "FollowUp", "The matching goal is completed; preserve it and create a linked follow-up."
+        if _structured_spec_matches(query, candidate) and active_candidate and same_mode and same_source:
+            return "DuplicateOf", "The stable goal ID and structured goal specification match."
+        if active_candidate and same_mode and same_source and _structured_spec_complete(query):
+            return "ContinuationOf", "The incoming request references the same stable goal ID."
+
+    if query_parent and query_parent == candidate_id:
+        return "SubgoalOf", "The query frame names this candidate as its parent."
+    if candidate_parent and candidate_parent == query_id:
+        return "ParentOf", "The candidate frame names the query frame as its parent."
+    if query_parent and query_parent == candidate_parent:
+        return "RelatedButSeparate", "The frames share an explicit parent but remain separate."
+
+    query_has_structure = _structured_goal_present(query)
+    candidate_has_structure = _structured_goal_present(candidate)
+    if query_goal and query_goal == candidate_goal:
+        if candidate.get("status", "").lower() == "completed":
+            return "FollowUp", "The matching goal is completed; preserve it and create a linked follow-up."
+        if _structured_spec_matches(query, candidate) and active_candidate and same_mode and same_source:
+            return "DuplicateOf", "The complete anchored goal specifications match."
+        return "RelatedButSeparate", "The text matches, but complete anchored goal evidence does not support reuse."
+
+    if query_has_structure and candidate_has_structure:
+        if _structured_spec_matches(query, candidate) and active_candidate and same_mode and same_source:
+            return "DuplicateOf", "Intent, outcome, scope, and entities match in the structured goal specs."
+        query_project = _known_frame_id(query.get("projectID"))
+        candidate_project = _known_frame_id(candidate.get("projectID"))
+        if query_project and query_project == candidate_project:
+            return "RelatedButSeparate", "The goals share an explicit project ID but have different specifications."
+        # Complete structured goals with no matching relationship evidence do
+        # not fall back to lexical overlap.
+        # Similarity is retrieval only. Without a declared relation or a full
+        # anchored match, leave the candidate undecided and create a new frame.
+    return None
+
+
+def _structured_spec_complete(goal: dict[str, Any]) -> bool:
+    intent_and_outcome = bool(
+        goal.get("intent")
+        and str(goal["intent"]).casefold() not in {"unknown", "unspecified"}
+        and str(goal.get("outcome", "")).strip()
+    )
+    has_anchor = bool(
+        _entity_keys(goal.get("entities"))
+        or str(goal.get("scope", "")).strip()
+        or goal.get("projectID")
+        or goal.get("continuationOfGoalID")
+    )
+    return intent_and_outcome and has_anchor
+
+
+def _subgoal_spec_is_admissible(query: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """Require an anchored child goal with scope compatible with its parent."""
+    if not query.get("intent") or str(query["intent"]).casefold() in {"unknown", "unspecified"}:
+        return False
+    if not str(query.get("outcome", "")).strip():
+        return False
+    query_anchors = _entity_keys(query.get("entities")) | _entity_keys(query.get("projectID"))
+    query_scope = _normalized_goal_text(query.get("scope"))
+    if not query_anchors and not query_scope:
+        return False
+    candidate_anchors = _entity_keys(candidate.get("entities")) | _entity_keys(candidate.get("projectID"))
+    candidate_scope = _normalized_goal_text(candidate.get("scope"))
+    if not candidate_anchors and not candidate_scope:
+        return False
+    nested_scope = bool(query_scope and candidate_scope and (
+        query_scope == candidate_scope
+        or query_scope in candidate_scope
+        or candidate_scope in query_scope
+    ))
+    query_project = _normalized_goal_text(query.get("projectID"))
+    candidate_project = _normalized_goal_text(candidate.get("projectID"))
+    same_project = bool(query_project and candidate_project and query_project == candidate_project)
+    entity_overlap = bool(query_anchors & (_entity_keys(candidate.get("entities")) | _entity_keys(candidate.get("projectID"))))
+    if query_project and candidate_project and query_project != candidate_project and not entity_overlap:
+        return False
+    if query_scope and candidate_scope and not (nested_scope or same_project or entity_overlap):
+        return False
+    if query_anchors and candidate_anchors and not (entity_overlap or same_project or nested_scope):
+        return False
+    return True
+
+
+def _dependency_ids(value: Any) -> set[str]:
+    """Extract frame IDs from structured dependency atoms/collections."""
+    text = str(value or "")
+    identifiers = re.findall(r"(?:frameID|FrameID|dependsOn|DependsOn)\s+([A-Za-z0-9_.:-]+)", text)
+    # Also accept a plain list of frame IDs, while excluding common empty/list
+    # markers. This keeps the parser compatible with the project's S-expr data.
+    if not identifiers:
+        identifiers = re.findall(r"[A-Za-z][A-Za-z0-9_.:-]*", text)
+    return {item for item in identifiers if item not in {"FrameDependency", "Dependencies"}}
 
 
 def _classify_relations(query_frame: dict[str, Any], hits: list[dict[str, Any]], relation_classes: list[str]) -> list[dict[str, Any]]:
+    """Classify retrieved candidates using explicit frame-algebra rules.
+
+    Similarity search supplies candidates only. The classifier uses exact goal
+    matches, explicit parent links, and deterministic goal-term set relations.
+    Candidates without those signals are left unclassified.
+    """
     if not hits:
         return []
 
-    payload = {
-        "allowed_relation_classes": relation_classes,
-        "query_frame": {
-            "frameID": query_frame["frameID"],
-            "parentID": query_frame["parentID"],
-            "status": query_frame["status"],
-            "priority": query_frame["priority"],
-            "deliverable": query_frame["deliverable"],
-            "results": query_frame["results"],
-        },
-        "candidate_frames": [
-            {
-                "frameID": hit["frameID"],
-                "distance": hit["distance"],
-                "document": hit["document"],
-                "metadata": hit["metadata"],
-            }
-            for hit in hits
-        ],
-    }
-
-    data = _call_classifier_llm(payload)
     allowed = set(relation_classes)
-    candidate_ids = {hit["frameID"] for hit in hits}
-
-    if "Unrelated" in allowed:
-        default_class = "Unrelated"
-    elif "RelatedButSeparate" in allowed:
-        default_class = "RelatedButSeparate"
-    else:
-        default_class = relation_classes[0]
-
-    clean: list[dict[str, Any]] = []
-    for item in data.get("relations", []):
-        frame_id_1 = _sym(item.get("frameID1", query_frame["frameID"]))
-        frame_id_2 = _sym(item.get("frameID2", ""))
-
-        if frame_id_1 != query_frame["frameID"]:
-            frame_id_1 = query_frame["frameID"]
-        if frame_id_2 not in candidate_ids:
+    relations: list[dict[str, Any]] = []
+    for hit in hits:
+        candidate = _candidate_frame_fields(hit)
+        if not candidate["frameID"]:
             continue
 
-        rel_class = _sym(item.get("class", default_class))
-        if rel_class not in allowed:
-            rel_class = default_class
+        decision = _symbolic_relation(query_frame, candidate)
+        if decision is None:
+            continue
+        relation_class, reason = decision
+        if relation_class not in allowed:
+            continue
 
-        confidence = max(0.0, min(1.0, _float(item.get("confidence", 0.0), 0.0)))
-        clean.append({
-            "frameID1": frame_id_1,
-            "frameID2": frame_id_2,
-            "class": rel_class,
-            "reason": _compact(item.get("reason", ""), 300),
-            "confidence": confidence,
+        relations.append({
+            "frameID1": query_frame["frameID"],
+            "frameID2": candidate["frameID"],
+            "class": relation_class,
+            "reason": reason,
+            "confidence": 1.0,
         })
-    return clean
+    return relations
 
 
 def _relations_to_sexpr(relations: list[dict[str, Any]]) -> str:
@@ -579,7 +1049,9 @@ def cfv2_compose_frame_relations(
     Returns:
         String S-expression:
         ((Relation (FrameID-1 FrameA) (FrameID-2 FrameB)
-                   (Class ContinuationOf) (Reason "...") (Confidence 0.8600)) ...)
+                   (Class DuplicateOf) (Reason "...") (Confidence 1.0000)) ...)
+
+        Embeddings retrieve candidates; explicit symbolic rules classify them.
     """
     provider = _provider_name(embedding_provider_repr)
     frames = _parse_frame_sketches(compact_frames_repr)
@@ -594,15 +1066,26 @@ def cfv2_compose_frame_relations(
     if query_frame is None:
         return "()"
 
-    computed_embeddings = _upsert_changed_frames(frames, provider)
-
-    query_embedding = computed_embeddings.get(query_frame_id)
-    if query_embedding is None:
+    explicit_hits = _search_explicit_goal_targets(query_frame, provider)
+    if explicit_hits:
+        # Explicit graph IDs are authoritative and do not need embedding rank.
+        hits = explicit_hits
+    else:
+        # Composition must not index a speculative frame before the caller
+        # decides whether to reuse an existing frame or create a new one.
         query_embedding = _embed_texts([_frame_document(query_frame)], provider)[0]
-
-    hits = _search_top_k(query_frame, query_embedding, provider, top_k)
+        hits = _search_top_k(query_frame, query_embedding, provider, top_k)
     if not hits:
         return "()"
 
     relations = _classify_relations(query_frame, hits, relation_classes)
     return _relations_to_sexpr(relations)
+
+
+def cfv2_index_frame(compact_frame_repr: str, embedding_provider_repr: str = "OpenAI") -> str:
+    """Index a frame after MeTTa has committed it to an active/completed space."""
+    frames = _parse_frame_sketches(compact_frame_repr)
+    if not frames:
+        return "()"
+    _upsert_changed_frames(frames, _provider_name(embedding_provider_repr))
+    return "FRAME-INDEXED"

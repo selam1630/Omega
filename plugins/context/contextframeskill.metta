@@ -2,6 +2,9 @@
    (progn
      (add-skill new-frame "Create a user-directed task frame" (description))
      (add-skill new-autonomous-frame "Create a low-priority frame for pursuing autonomous goals" (description))
+     (add-skill new-autonomous-goal "Create an autonomous frame with an explicit structured goal spec" (goal_spec))
+     (add-skill new-subgoal "Create a child frame using an explicit structured goal spec and parent goal ID" (goal_spec))
+     (add-skill update-goal-spec "Set structured details for the focused frame goal; reruns symbolic composition" (goal_spec))
      (add-skill switch-mode "Toggle Fast/Slow root mode" ())
      (add-skill switch-frame "Focus an admitted frame" (frameID))
      (add-skill send_probe "Extend Slow-mode processing time" ())
@@ -23,6 +26,10 @@
       ("CONTEXT_FRAME_MANAGEMENT_SKILLS:"
        "- Create top-level frame: new-frame description" (newline)
        "- Create low-priority Slow autonomous frame: new-autonomous-frame description" (newline)
+       "- Create a structured autonomous goal: new-autonomous-goal (GoalSpec (intent implement) (outcome \"produce a report\") (scope \"project A\") (entities (Report)) (projectID ProjectA) (parentGoalID ()) (continuationOfGoalID ()) (dependencies ()))" (newline)
+       "- For a multi-step request, refine the focused frame with: update-goal-spec (GoalSpec (intent implement) (outcome \"produce a report\") (scope \"project A\") (entities (Report)) (projectID ProjectA) (parentGoalID ()) (continuationOfGoalID ()) (dependencies ()))" (newline)
+       "- Create a child only when the parent is explicit and the child has an intent, bounded outcome, and compatible scope/entity anchor: new-subgoal (GoalSpec (intent implement) (outcome \"write the report summary\") (scope \"project A\") (entities (Report)) (projectID ProjectA) (parentGoalID GoalA) (continuationOfGoalID ()) (dependencies ()))" (newline)
+       "- Use these structured tools only when useful for complex goals. Never guess relationship IDs. If goal relation is ambiguous, keep a separate frame." (newline)
        "- Toggle Fast/Slow root mode: switch-mode" (newline)
        "- Focus an admitted frame: switch-frame frameID" (newline)
        "- Extend Slow-mode processing time without going into sleep: send_probe" (newline)
@@ -44,6 +51,15 @@
 
 (= (new-autonomous-frame $description)
    (cfv2-create-autonomous-frame $description 0.5 Slow))
+
+(= (new-autonomous-goal $spec)
+   (cfv2-create-autonomous-goal-from-spec $spec))
+
+(= (new-subgoal $spec)
+   (cfv2-create-subgoal-from-spec $spec))
+
+(= (update-goal-spec $spec)
+   (cfv2-update-current-goal-spec $spec))
 
 (= (switch-frame $frameID)
    (cfv2-load-frame $frameID))

@@ -1,0 +1,62 @@
+[
+  {
+    "id": "same-structured-goal",
+    "query": {"goalID": "q1", "intent": "forecast", "outcome": "daily forecast", "scope": "Addis Ababa", "entities": ["Addis Ababa"], "projectID": "weather", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "daily forecast", "scope": "Addis Ababa", "entities": ["Addis Ababa"], "projectID": "weather", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": "DuplicateOf", "action": "ReuseExistingFrame", "evidence": "intent, outcome, scope, entities, and project match"
+  },
+  {
+    "id": "explicit-continuation-id",
+    "query": {"goalID": "g1", "continuationOfGoalID": "g1", "intent": "forecast", "outcome": "hourly forecast", "scope": "Addis Ababa", "entities": ["Addis Ababa"], "projectID": "weather", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "daily forecast", "scope": "Addis Ababa", "entities": ["Addis Ababa"], "projectID": "weather", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": "ContinuationOf", "action": "ReuseExistingFrame", "evidence": "continuationOfGoalID explicitly references the candidate goal"
+  },
+  {
+    "id": "explicit-child-goal",
+    "query": {"goalID": "g2", "parentGoalID": "g1", "intent": "recommend", "outcome": "clothing recommendation", "scope": "based on today's weather", "entities": ["weather", "clothing"], "projectID": "weather", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "daily forecast", "scope": "Addis Ababa", "entities": ["weather"], "projectID": "weather", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": "SubgoalOf", "action": "CreateChildFrame", "evidence": "parentGoalID explicitly references the candidate goal"
+  },
+  {
+    "id": "explicit-dependency",
+    "query": {"goalID": "g2", "intent": "publish", "outcome": "publish the report", "scope": "quarterly review", "entities": ["report"], "projectID": "review", "dependencies": ["g1"], "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "analyze", "outcome": "analyze results", "scope": "quarterly review", "entities": ["results"], "projectID": "review", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": "DependsOn", "action": "CreateSeparateFrame", "evidence": "dependencies explicitly contains the candidate goal ID"
+  },
+  {
+    "id": "candidate-depends-on-query",
+    "query": {"goalID": "g1", "intent": "collect", "outcome": "collect measurements", "scope": "experiment A", "entities": ["measurements"], "projectID": "experiment", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f2", "goalID": "g2", "intent": "analyze", "outcome": "analyze measurements", "scope": "experiment A", "entities": ["measurements"], "projectID": "experiment", "dependencies": ["g1"], "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": "Blocks", "action": "CreateSeparateFrame", "evidence": "candidate dependencies explicitly contains the query goal ID"
+  },
+  {
+    "id": "same-project-different-goals",
+    "query": {"goalID": "g3", "intent": "recommend", "outcome": "clothing recommendation", "scope": "based on weather", "entities": ["weather", "clothing"], "projectID": "weather", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "daily forecast", "scope": "Addis Ababa", "entities": ["weather"], "projectID": "weather", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": "RelatedButSeparate", "action": "CreateSeparateFrame", "evidence": "same explicit project ID, distinct goal specifications"
+  },
+  {
+    "id": "shared-word-different-project",
+    "query": {"goalID": "g3", "intent": "plan", "outcome": "plan team schedule", "scope": "staffing", "entities": ["team"], "projectID": "staffing", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "weather forecast for team event", "scope": "outdoor event", "entities": ["team", "weather"], "projectID": "weather", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": null, "action": "CreateSeparateFrame", "evidence": "shared word is insufficient and project IDs differ"
+  },
+  {
+    "id": "same-entity-unrelated-intents",
+    "query": {"goalID": "g3", "intent": "repair", "outcome": "repair the weather station", "scope": "sensor hardware", "entities": ["weather station"], "projectID": "maintenance", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "produce a weather forecast", "scope": "daily city forecast", "entities": ["weather station"], "projectID": "weather", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": null, "action": "CreateSeparateFrame", "evidence": "entity overlap without a shared project or explicit relation is insufficient"
+  },
+  {
+    "id": "same-words-conflicting-structured-intent",
+    "query": {"goalID": "g3", "intent": "repair", "outcome": "weather forecast device", "scope": "sensor hardware", "entities": ["weather device"], "projectID": "maintenance", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "weather forecast device", "scope": "daily report", "entities": ["weather device"], "projectID": "weather", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": null, "action": "CreateSeparateFrame", "evidence": "same phrasing cannot override conflicting intent and project structure"
+  },
+  {
+    "id": "completed-frame-is-not-reused",
+    "query": {"goalID": "g1", "intent": "forecast", "outcome": "daily forecast", "scope": "Addis Ababa", "entities": ["Addis Ababa"], "projectID": "weather", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "daily forecast", "scope": "Addis Ababa", "entities": ["Addis Ababa"], "projectID": "weather", "status": "Completed", "source": "UserDirective", "mode": "Fast"},
+    "relation": "FollowUp", "action": "CreateSeparateFrame", "evidence": "matching specification but candidate is completed"
+  }
+]

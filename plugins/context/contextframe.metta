@@ -1,9 +1,7 @@
 (= (getFrameSkillsCompact) (getSkills))
 
-;; TODO: Frame composition is now based on semantic search and LLM classification,
-;;       for the future development it should avoid LLM classification and just
-;;       use symbolic reasoning, of course there is an issue of not enough dataset,
-;;       try to explore factor graph based reasoning of PLN/NAL it seems like a good approach
+;; Frame composition retrieves candidates by embedding and applies symbolic
+;; goal/parent rules. MeTTa maps the selected relation to a frame action.
 
 (= (cfv2ModeFast) Fast)
 (= (cfv2ModeSlow) Slow)
@@ -97,6 +95,28 @@
 (= (cfv2-pruned-audit-entry $event)
    (py-call (frame_helpers.cfv2_pruned_audit_entry (repr $event))))
 
+(= (cfv2-extract-goal-baseline $message)
+   (sread
+      (py-call
+         (frame_relation.cfv2_extract_goal_baseline
+            (repr $message) "" (repr (commchannel))))))
+
+(= (cfv2-normalize-goal-spec $frameID $spec)
+   (sread
+      (py-call
+         (frame_relation.cfv2_update_goal_spec
+            (repr $frameID) (repr $spec) (repr (embeddingprovider))))))
+
+(= (cfv2-validate-subgoal-spec $spec)
+   (sread
+      (py-call
+         (frame_relation.cfv2_validate_subgoal_spec (repr $spec)))))
+
+(= (cfv2-validate-goal-spec $spec)
+   (sread
+      (py-call
+         (frame_relation.cfv2_validate_goal_spec (repr $spec)))))
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Defaults
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -142,7 +162,7 @@
          (kind SkillSet)
          (capabilities
             (send remember query episodes pin read-file write-file append-file websearch tavily-search technical-analysis
-               metta new-frame new-autonomous-frame switch-frame switch-mode show-root-frame show-current-frame show-frame-index
+               metta new-frame new-autonomous-frame new-autonomous-goal new-subgoal update-goal-spec switch-frame switch-mode show-root-frame show-current-frame show-frame-index
                show-active-framespace show-completed-framespace cfv2-get-relation complete-goals-stm complete-goals-ltm clear-frame-junk))
          (rating 1.0)))))
 
@@ -172,20 +192,34 @@
       (global-budget (get-state &cfv2-global-budget))
       (global-constraints (get-state &cfv2-global-constraints))))
 
-(= (cfv2-make-goal $goalID $frameID $subFrameID $description $source $priority $criteria)
+(= (cfv2-make-goal $goalID $frameID $subFrameID $parentFrameID $description $source $priority $criteria $goalSpec)
    (Goal
       (goalID $goalID)
       (frameID $frameID)
       (sub-frameID $subFrameID)
+      (parent-frameID $parentFrameID)
       (description $description)
       (status Active)
       (source $source)
       (priority $priority)
-      (dependencies ())
+      (intent (cfv2-goal-spec-intent $goalSpec))
+      (outcome (cfv2-goal-spec-outcome $goalSpec))
+      (scope (cfv2-goal-spec-scope $goalSpec))
+      (entities (cfv2-goal-spec-entities $goalSpec))
+      (projectID (cfv2-goal-spec-project $goalSpec))
+      (parentGoalID (cfv2-goal-spec-parent $goalSpec))
+      (continuationOfGoalID (cfv2-goal-spec-continuation $goalSpec))
+      (dependencies (cfv2-goal-spec-dependencies $goalSpec))
       (success-criteria $criteria)
       (created-at (cfv2-now))
       (completed-at ())
       (completion-summary ())))
+
+(= (cfv2-make-goal $goalID $frameID $subFrameID $parentFrameID $description $source $priority $criteria)
+   (cfv2-make-goal $goalID $frameID $subFrameID $parentFrameID $description $source $priority $criteria
+      (GoalSpec (intent Unspecified) (outcome $description) (scope "")
+         (entities ()) (projectID "") (parentGoalID ())
+         (continuationOfGoalID ()) (dependencies ()))))
 
 (= (cfv2-make-deliverable $description)
    (Deliverable
@@ -618,9 +652,77 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; TODO: change the default method, modules, constraints, budget, etc; they are bloating the frame.
 (= (cfv2-create-frame $source $description $priority $mode)
-   (let* (($frameID (cfv2-make-id Frame))
-          ($goalSpaceID (cfv2-make-id &GoalSpace))
+   (let $baseline
+      (if (== $source UserDirective)
+          (cfv2-extract-goal-baseline $description)
+          (GoalSpec (intent Unspecified) (outcome $description)
+             (scope "") (entities ()) (projectID "")
+             (parentGoalID ()) (continuationOfGoalID ()) (dependencies ())))
+      (cfv2-create-frame-with-goal-spec $source $description $priority $mode $baseline)))
+
+(= (cfv2-create-frame-with-goal-spec $source $description $priority $mode $baseline)
+   (cfv2-create-frame-with-goal-spec $source $description $priority $mode $baseline False))
+
+(= (cfv2-create-frame-with-goal-spec $source $description $priority $mode $baseline $requireParent)
+   (let* (($parentGoalID (cfv2-goal-spec-parent $baseline))
+          ($parentFrameID ())
+          ($frameID (cfv2-make-id Frame))
+          ($compFrame
+             (Frame
+                (frameID $frameID)
+                (parent-frameID $parentFrameID)
+                (source $source)
+                (priority $priority)
+                (status Active)
+                (frame-mode $mode)
+                (goal $description)
+                (intent (cfv2-goal-spec-intent $baseline))
+                (outcome (cfv2-goal-spec-outcome $baseline))
+                (scope (cfv2-goal-spec-scope $baseline))
+                (entities (cfv2-goal-spec-entities $baseline))
+                (projectID (cfv2-goal-spec-project $baseline))
+                (goalID ())
+                (parentGoalID (cfv2-goal-spec-parent $baseline))
+                (continuationOfGoalID (cfv2-goal-spec-continuation $baseline))
+                (dependencies (cfv2-goal-spec-dependencies $baseline))
+                (deliverables ($description))
+                (results ())))
+          ($relations (cfv2-compose-relations $frameID $compFrame))
+          ($reuseTarget (if (== $source UserDirective)
+                            (cfv2-compose-reuse-target $relations) ()))
+          ($childParent (if (== $reuseTarget ())
+                            (if (not (== $parentFrameID ()))
+                                $parentFrameID
+                                (cfv2-compose-child-parent $relations)) ())))
+      (if (and (== $requireParent True) (== $childParent ()))
+          (SUBGOAL-PARENT-NOT-FOUND-OR-NOT-ADMISSIBLE)
+          (progn
+         ;; Persist graph edges for inspection, regardless of the chosen action.
+         (change-state! &cfv2-relational-space
+            (append (get-state &cfv2-relational-space) $relations))
+         (if (== $reuseTarget ())
+             (cfv2-create-frame-record
+                $frameID $source $description $priority $mode $childParent $baseline)
+             (cfv2-route-user-message-to-frame $reuseTarget $description $mode))))))
+
+;; Apply a message to an admitted active frame when the algebra says it is the
+;; same task. Loading first makes that frame the focus before recording history.
+(= (cfv2-route-user-message-to-frame $frameID $message $mode)
+   (progn
+      (change-state! &cfv2-root-mode $mode)
+      (cfv2-load-frame $frameID)
+      (if (== (get-state &cfv2-current-frame-id) $frameID)
+          (progn
+             (cfv2-record-message-for-current-frame $message)
+             (ExistingFrameUpdated $frameID))
+          (FRAME-ROUTE-FAILED $frameID))))
+
+;; Store a genuinely new frame. $parentFrameID is non-empty only for a
+;; SubgoalOf composition decision.
+(= (cfv2-create-frame-record $frameID $source $description $priority $mode $parentFrameID $goalSpec)
+   (let* (($goalSpaceID (cfv2-make-id &GoalSpace))
           ($subFrameSpaceID (cfv2-make-id &SubFrameSpace))
+          ($goalID (cfv2-make-id Goal))
           ($now (cfv2-now))
           ($_ (cfv2-add-frame-event $frameID (cfv2-history-event-type $source) $description))
           ($historySummary
@@ -628,13 +730,10 @@
                 (cfv2-get-frame-events $frameID ())
                 (cfv2-prune-summary (cfv2-get-frame-prune-record $frameID))))
           ($deliverables $description)
-          ($subframe (cfv2-create-sub-frame $frameID $subFrameSpaceID $goalSpaceID $description $source $priority $deliverables))
-          ($compFrame (Frame (frameID $frameID) (parent-frameID ()) (source $source) (priority $priority) (status Active) (frame-mode $mode) (deliverables ($deliverables)) (results ())))
-          ($relation (cfv2-compose-relations $frameID $compFrame))
-          ($_ (change-state! &cfv2-relational-space (append (get-state &cfv2-relational-space) $relation)))
+          ($subframe (cfv2-create-sub-frame $frameID $parentFrameID $subFrameSpaceID $goalSpaceID $description $source $priority $deliverables $goalSpec $goalID))
           ($frame (Frame
              (frameID $frameID)
-             (parent-frameID ())
+             (parent-frameID $parentFrameID)
              (source $source)
              (priority $priority) ;; For future their should be heuristic to determine the priority of a frame based on the priority of its goal.
              (goal-namespace $goalSpaceID)
@@ -657,16 +756,25 @@
          )
 
       (progn
+         ;; Register the child subframe inside its parent's subframe space.
+         (cfv2-register-child-subframe $parentFrameID $subframe)
          (cfv2-snapshot-current-frame Active $frame)
+         ;; Index only after the frame has been admitted to MeTTa state.
+         (cfv2-index-frame-sketch $frame)
          ; (log DEBUG "context" (CREATING-FRAME $frameID FROM $source WITH-MODE $mode))
          (cfv2-index-current-frame $frameID Active)
          ; (log DEBUG "context" (CREATING-FRAME $frameID FROM $source WITH-MODE $mode))
          (change-state! &cfv2-last-admitted-frame-id $frameID)
          (FRAME-CREATED-AND-STORED-IN-ACTIVE-FRAME-SPACE)
 
-         (if (and (== $source UserDirective) (== (cfv2-root-mode) Slow))
-            (progn (cfv2-switch-mode) (cfv2-load-frame $frameID) "NEW USER DIRECTED FRAME CREATED AND SWITCHED TO FAST MODE")
-            _)
+         (if (and (== $source UserDirective) (not (== $parentFrameID ())))
+            (progn
+               (change-state! &cfv2-root-mode $mode)
+               (cfv2-load-frame $frameID)
+               "SUBGOAL FRAME CREATED AND FOCUSED")
+            (if (and (== $source UserDirective) (== (cfv2-root-mode) Slow))
+                (progn (cfv2-switch-mode) (cfv2-load-frame $frameID) "NEW USER DIRECTED FRAME CREATED AND SWITCHED TO FAST MODE")
+                _))
 
          (NewframeID $frameID)
          )))
@@ -677,6 +785,45 @@
 
 (= (cfv2-create-autonomous-frame $description $priority $mode)
    (cfv2-create-frame AgentDirective $description $priority $mode))
+
+(= (cfv2-create-subgoal-from-spec $spec)
+   (let $goalSpec (cfv2-validate-subgoal-spec $spec)
+      (if (cfv2-is-goal-spec $goalSpec)
+          (cfv2-create-frame-with-goal-spec
+             UserDirective
+             (cfv2-goal-spec-outcome $goalSpec)
+             1.0
+             Fast
+             $goalSpec
+             True)
+          (InvalidSubgoalSpec $goalSpec))))
+
+(= (cfv2-create-autonomous-goal-from-spec $spec)
+   (let $goalSpec (cfv2-validate-goal-spec $spec)
+      (if (cfv2-is-goal-spec $goalSpec)
+          (cfv2-create-frame-with-goal-spec
+             AgentDirective
+             (cfv2-goal-spec-outcome $goalSpec)
+             0.5
+             Slow
+             $goalSpec
+             (if (== (cfv2-goal-spec-parent $goalSpec) ()) False True))
+          (InvalidAutonomousGoalSpec $goalSpec))))
+
+(= (cfv2-is-goal-spec
+      (GoalSpec $intent $outcome $scope $entities $projectID $parentGoalID
+                $continuationOfGoalID $dependencies))
+   True)
+(= (cfv2-is-goal-spec (GoalSpecUpdate $reason $details)) False)
+
+(= (cfv2-goal-spec-intent (GoalSpec (intent $value) $_ $_ $_ $_ $_ $_ $_)) $value)
+(= (cfv2-goal-spec-outcome (GoalSpec $_ (outcome $value) $_ $_ $_ $_ $_ $_)) $value)
+(= (cfv2-goal-spec-scope (GoalSpec $_ $_ (scope $value) $_ $_ $_ $_ $_)) $value)
+(= (cfv2-goal-spec-entities (GoalSpec $_ $_ $_ (entities $value) $_ $_ $_ $_)) $value)
+(= (cfv2-goal-spec-project (GoalSpec $_ $_ $_ $_ (projectID $value) $_ $_ $_)) $value)
+(= (cfv2-goal-spec-parent (GoalSpec $_ $_ $_ $_ $_ (parentGoalID $value) $_ $_)) $value)
+(= (cfv2-goal-spec-continuation (GoalSpec $_ $_ $_ $_ $_ $_ (continuationOfGoalID $value) $_)) $value)
+(= (cfv2-goal-spec-dependencies (GoalSpec $_ $_ $_ $_ $_ $_ $_ (dependencies $value))) $value)
 
 (= (cfv2-record-message-for-current-frame $msg)
    (if (== (get-state &cfv2-current-frame-id) ())
@@ -701,16 +848,149 @@
                 ParentOf DependsOn Blocks Supersedes SameProject
                 SameFailureCluster RelatedButSeparate Unrelated))
 
+;; Embeddings retrieve candidates; frame_relation applies symbolic goal/parent rules.
 ;; TODO: Add a hyperparameter config since K is set to 5 by default.
+(= (cfv2-index-frame-sketch $frame)
+   (let* (($goalNamespace (cfv2-frame-goal-namespace $frame))
+          ($goal (car-atom (get-state $goalNamespace))))
+      (py-call
+         (frame_relation.cfv2_index_frame
+            (repr ($frame $goal))
+            (repr (embeddingprovider))))))
+
 (= (cfv2-compose-relations $queryFrameID $compFrame)
    (sread
       (py-call
          (frame_relation.cfv2_compose_frame_relations
-            (repr ($compFrame))
+            (repr ($compFrame (get-state &cfv2-relational-space)))
             (repr $queryFrameID)
             (repr (cfv2-relation-types))
             (repr (embeddingprovider))
             5))))
+
+(= (cfv2-update-current-goal-spec $spec)
+   (let* (($frameID (get-state &cfv2-current-frame-id))
+          ($normalized (cfv2-normalize-goal-spec $frameID $spec)))
+      (if (or (== $frameID ())
+              (not (cfv2-is-goal-spec $normalized)))
+          (InvalidGoalSpecUpdate $normalized)
+          (let* (($goalSpace (get-state &cfv2-current-goal-namespace))
+                 ($oldGoal (car-atom (get-state $goalSpace)))
+                 ($updatedGoal (cfv2-replace-goal-fields $oldGoal $normalized)))
+             (progn
+                (change-state! $goalSpace ($updatedGoal))
+                (cfv2-reindex-current-frame)
+                (GOAL-SPEC-UPDATED-AND-RELATIONS-REFRESHED $frameID))))))
+
+(= (cfv2-replace-goal-fields
+      (Goal (goalID $goalID) (frameID $frameID) (sub-frameID $subFrameID)
+            (parent-frameID $parentFrameID) (description $description)
+            (status $status) (source $source) (priority $priority)
+            $oldIntent $oldOutcome $oldScope $oldEntities $oldProject
+            $oldParent $oldContinuation $oldDependencies
+            (success-criteria $criteria) (created-at $createdAt)
+            (completed-at $completedAt) (completion-summary $completionSummary))
+      (GoalSpec (intent $intent) (outcome $outcome) (scope $scope)
+                (entities $entities) (projectID $projectID)
+                (parentGoalID $parentGoalID) (continuationOfGoalID $continuationOfGoalID)
+                (dependencies $dependencies)))
+   (Goal (goalID $goalID) (frameID $frameID) (sub-frameID $subFrameID)
+      (parent-frameID $parentFrameID) (description $description)
+      (status $status) (source $source) (priority $priority)
+      (intent $intent) (outcome $outcome) (scope $scope) (entities $entities)
+      (projectID $projectID) (parentGoalID $parentGoalID)
+      (continuationOfGoalID $continuationOfGoalID) (dependencies $dependencies)
+      (success-criteria $criteria) (created-at $createdAt)
+      (completed-at $completedAt) (completion-summary $completionSummary)))
+
+(= (cfv2-reindex-current-frame)
+   (let* (($frameID (get-state &cfv2-current-frame-id))
+          ($frame (cfv2-current-frame))
+          ($relations (cfv2-compose-relations (get-state &cfv2-current-frame-id) $frame)))
+      (progn
+         (cfv2-index-frame-sketch $frame)
+         (change-state! &cfv2-relational-space
+            (append
+               (filter-atom (get-state &cfv2-relational-space) $old
+                  (not (== (cfv2-relation-from $old) $frameID)))
+               $relations))
+         (GOAL-SPEC-REINDEXED))))
+
+(= (cfv2-relation-from
+      (Relation (FrameID-1 $from) (FrameID-2 $to) (Class $class)
+                (Reason $reason) (Confidence $confidence)))
+   $from)
+
+(= (cfv2-relation-class
+      (Relation (FrameID-1 $from) (FrameID-2 $to) (Class $class)
+                (Reason $reason) (Confidence $confidence)))
+   $class)
+(= (cfv2-relation-target
+      (Relation (FrameID-1 $from) (FrameID-2 $to) (Class $class)
+                (Reason $reason) (Confidence $confidence)))
+   $to)
+
+(= (cfv2-first-relation-target $relations $class)
+   (let $matches
+      (collapse
+         (let $relation (superpose $relations)
+            (if (== (cfv2-relation-class $relation) $class)
+                (cfv2-relation-target $relation)
+                ())))
+      (if (== $matches ()) () (car-atom $matches))))
+
+(= (cfv2-default-composition-action ())
+   (CompositionAction CreateSeparateFrame () Unrelated))
+(= (cfv2-default-composition-action $relations)
+   (CompositionAction CreateSeparateFrame
+      (cfv2-relation-target (car-atom $relations))
+      (cfv2-relation-class (car-atom $relations))))
+
+;; Frame algebra action table: duplicate/continuation reuse, subgoal creates a
+;; child, and all other relations keep a separate frame plus their graph edge.
+(= (cfv2-compose-action $relations)
+   (let* (($duplicate (cfv2-first-relation-target $relations DuplicateOf))
+          ($continuation (cfv2-first-relation-target $relations ContinuationOf))
+          ($subgoal (cfv2-first-relation-target $relations SubgoalOf))
+          ($default (if (== $relations ())
+                        (cfv2-default-composition-action ())
+                        (cfv2-default-composition-action $relations))))
+      (if (not (== $duplicate ()))
+          (CompositionAction ReuseExistingFrame $duplicate DuplicateOf)
+          (if (not (== $continuation ()))
+              (CompositionAction ReuseExistingFrame $continuation ContinuationOf)
+              (if (not (== $subgoal ()))
+                  (CompositionAction CreateChildFrame $subgoal SubgoalOf)
+                  $default)))))
+
+(= (cfv2-composition-action-kind
+      (CompositionAction $action $target $relation)) $action)
+(= (cfv2-composition-action-target
+      (CompositionAction $action $target $relation)) $target)
+
+(= (cfv2-active-frame-exists $frameID)
+   (not (== () (cfv2-get-frame $frameID &cfv2-active-framespace))))
+
+;; Duplicate and continuation reuse an active same-mode frame. Completed or
+;; unavailable targets are never reused; the caller creates a fresh frame.
+(= (cfv2-compose-reuse-target $relations)
+   (let* (($action (cfv2-compose-action $relations))
+          ($kind (cfv2-composition-action-kind $action))
+          ($target (cfv2-composition-action-target $action)))
+      (if (and (== $kind ReuseExistingFrame)
+               (cfv2-active-frame-exists $target))
+          $target
+          ())))
+
+;; A subgoal remains its own frame, linked to its active parent by parent-frameID.
+(= (cfv2-compose-child-parent $relations)
+   (let* (($action (cfv2-compose-action $relations))
+          ($kind (cfv2-composition-action-kind $action))
+          ($parent (cfv2-composition-action-target $action)))
+      (if (and (== $kind CreateChildFrame)
+               (cfv2-active-frame-exists $parent))
+          $parent
+          ())))
 
 ;; To be used as a tool for the agent.
 (= (cfv2-get-relation $currentframeID)
@@ -720,11 +1000,10 @@
 ;; SubFrame creation
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(= (cfv2-create-sub-frame $frameID $subFrameSpaceID $goalSpace $description $source $priority $deliverables)
+(= (cfv2-create-sub-frame $frameID $parentFrameID $subFrameSpaceID $goalSpace $description $source $priority $deliverables $goalSpec $goalID)
        (let* (($subFrameID (cfv2-make-id SubFrame))
-              ($goalID (cfv2-make-id Goal))
-              ($goal (cfv2-make-goal $goalID $frameID $subFrameID
-                        $description $source $priority $deliverables))
+              ($goal (cfv2-make-goal $goalID $frameID $subFrameID $parentFrameID
+                        $description $source $priority $deliverables $goalSpec))
               ($subFrame
                  (SubFrame
                     (sub-frameID $subFrameID)
@@ -842,6 +1121,49 @@
             $modules $budget $constraints $deliverables $subFrameNamespace $results $createdAt $updatedAt $completedTimestamp $completedSummary)
             $frameID)
     (if (== $currentID $frameID) True False))
+
+(= (cfv2-frame-id
+      (Frame (frameID $frameID) (parent-frameID $parentID) (source $source)
+             (priority $priority) (goal-namespace $goalNamespace) (status $status)
+             (frame-mode $frameMode) (hypotheses $hypotheses) (method $method)
+             (history-summary $historySummary) (modules $modules) (budget $budget)
+             (constraints $constraints) (deliverables $deliverables)
+             (sub-frame-namespace $subFrameNamespace) (results $results)
+             (created-at $createdAt) (updated-at $updatedAt)
+             (completed-timestamp $completedTimestamp)
+             (completed-summary $completedSummary)))
+   $frameID)
+
+(= (cfv2-frame-subframe-namespace
+      (Frame (frameID $frameID) (parent-frameID $parentID) (source $source)
+             (priority $priority) (goal-namespace $goalNamespace) (status $status)
+             (frame-mode $frameMode) (hypotheses $hypotheses) (method $method)
+             (history-summary $historySummary) (modules $modules) (budget $budget)
+             (constraints $constraints) (deliverables $deliverables)
+             (sub-frame-namespace $subFrameNamespace) (results $results)
+             (created-at $createdAt) (updated-at $updatedAt)
+             (completed-timestamp $completedTimestamp)
+             (completed-summary $completedSummary)))
+   $subFrameNamespace)
+
+(= (cfv2-frame-goal-namespace
+      (Frame (frameID $frameID) (parent-frameID $parentID) (source $source)
+             (priority $priority) (goal-namespace $goalNamespace) (status $status)
+             (frame-mode $frameMode) (hypotheses $hypotheses) (method $method)
+             (history-summary $historySummary) (modules $modules) (budget $budget)
+             (constraints $constraints) (deliverables $deliverables)
+             (sub-frame-namespace $subFrameNamespace) (results $results)
+             (created-at $createdAt) (updated-at $updatedAt)
+             (completed-timestamp $completedTimestamp)
+             (completed-summary $completedSummary)))
+   $goalNamespace)
+
+(= (cfv2-register-child-subframe () $subframe)
+   NO-PARENT-SUBFRAME-LINK-REQUIRED)
+(= (cfv2-register-child-subframe $parentFrameID $subframe)
+   (let* (($parentFrame (cfv2-get-frame $parentFrameID &cfv2-active-framespace))
+          ($parentSpace (cfv2-frame-subframe-namespace $parentFrame)))
+      (cfv2-add-sub-frame $subframe $parentSpace)))
 
 (= (cfv2-check-frame-id (FrameRef (frameID $currentID) $parentFrameID $space
             $source $priority (status $refStatus) $frameMode

@@ -26,7 +26,10 @@ LLM_COMMANDS = {
     "episodes",
     "metta",
     "new-autonomous-frame",
+    "new-autonomous-goal",
     "new-frame",
+    "new-subgoal",
+    "update-goal-spec",
     "pin",
     "query",
     "read-file",
@@ -49,6 +52,7 @@ LLM_COMMANDS = {
     "get-io-policy",
     "write-file-b64",
 }
+STRUCTURED_GOAL_COMMANDS = {"new-autonomous-goal", "new-subgoal", "update-goal-spec"}
 TWO_ARG_COMMANDS = {
     "write-file",
     "append-file",
@@ -224,6 +228,10 @@ def balance_parentheses(s):
             continue
         cmd = parts[0]
         rest = parts[1].strip() if len(parts) > 1 else ""
+        if cmd in STRUCTURED_GOAL_COMMANDS:
+            # Preserve the structured argument sequence for the MeTTa parser.
+            sexprs.append(f"({cmd} {rest})")
+            continue
         if cmd in TWO_ARG_COMMANDS:
             if not rest:
                 sexprs.append(f"({cmd})")

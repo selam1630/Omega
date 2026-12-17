@@ -16,6 +16,8 @@ logger = get_logger(__name__)
 
 _running = False
 _last_message = ""
+_context_identities = set()
+_last_context_identity = ""
 _msg_lock = threading.Lock()
 _state_lock = threading.Lock()
 
@@ -98,9 +100,11 @@ def _download_file(url, timeout=30):
             attach = None
         return attach
         
-def _set_last(msg):
+def _set_last(msg, context_identity=""):
     global _last_message
     with _msg_lock:
+        if context_identity:
+            _context_identities.add(str(context_identity))
         if _last_message == "":
             _last_message = msg
         else:
@@ -108,11 +112,20 @@ def _set_last(msg):
 
 
 def getLastMessage():
-    global _last_message
+    global _last_message, _last_context_identity
     with _msg_lock:
         tmp = _last_message
         _last_message = ""
+        _last_context_identity = (
+            next(iter(_context_identities)) if len(_context_identities) == 1 else ""
+        )
+        _context_identities.clear()
         return tmp
+
+
+def getContextIdentity():
+    with _msg_lock:
+        return _last_context_identity
 
 
 def _parse_auth_candidate(msg):
@@ -442,7 +455,9 @@ def _poll_channel(channel_id):
                 else:
                     text = "\n".join(file_info)
 
-            _set_last(f"<@{user_id}> ({display_name}): {text}")
+            owner_id = str(_authenticated_user_id or user_id)
+            identity = channels.context_identity_key("slack", channel_id, owner_id)
+            _set_last(f"<@{user_id}> ({display_name}): {text}", identity)
         elif state == "auth_bound":
             send_message(f"Authentication successful for {display_name}.")
 
@@ -601,6 +616,9 @@ class SlackChannel(channels.CommChannel):
 
     def receive(self) -> str:
         return getLastMessage()
+
+    def get_context_identity(self) -> str:
+        return getContextIdentity()
 
     def send(self, message: str) -> None:
         send_message(message)

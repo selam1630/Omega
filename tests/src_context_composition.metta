@@ -102,6 +102,9 @@
 !(let $goal (cfv2-make-goal GoalSchemaTest ExistingFrame ChildSchemaTest ()
       "daily forecast" UserDirective 1.0 (ForecastAvailable))
    (test (contains-text (repr $goal) "success-criteria") True))
+!(let $goal (cfv2-make-goal GoalSchemaTest ExistingFrame ChildSchemaTest ()
+      "daily forecast" UserDirective 1.0 (ForecastAvailable))
+   (test (contains-text (repr $goal) "ownerID") True))
 
 ;; A continuation focuses and updates the existing frame's history.
 !(test

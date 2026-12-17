@@ -16,6 +16,8 @@ _running = False
 _sock = None
 _sock_lock = threading.Lock()
 _last_message = ""
+_context_identities = set()
+_last_context_identity = ""
 _msg_lock = threading.Lock()
 _channel = None
 _connected = False
@@ -30,20 +32,31 @@ def _send(cmd):
         _sock.sendall((cmd + "\r\n").encode())
     time.sleep(1)
 
-def _set_last(msg):
+def _set_last(msg, context_identity=""):
     global _last_message
     with _msg_lock:
+        if context_identity:
+            _context_identities.add(str(context_identity))
         if _last_message == "":
             _last_message = msg
         else:
             _last_message = _last_message + " | " + msg
 
 def getLastMessage():
-    global _last_message
+    global _last_message, _last_context_identity
     with _msg_lock:
         tmp = _last_message
         _last_message = ""
+        _last_context_identity = (
+            next(iter(_context_identities)) if len(_context_identities) == 1 else ""
+        )
+        _context_identities.clear()
         return tmp
+
+
+def getContextIdentity():
+    with _msg_lock:
+        return _last_context_identity
 
 
 def _normalize_nick(nick):
@@ -155,7 +168,8 @@ def _irc_session(channel, server, port, nick):
                         msg = trailing.split(" :", 1)[1]
                         state = _is_allowed_message(sender_nick, msg)
                         if state == "allow":
-                            _set_last(f"{sender_nick}: {msg}")
+                            identity = channels.context_identity_key("irc", _channel, _normalize_nick(sender_nick))
+                            _set_last(f"{sender_nick}: {msg}", identity)
                         elif state == "auth_bound":
                             send_message(f"Authentication successful for {sender_nick}.")
                     except Exception as e:
@@ -237,6 +251,9 @@ class IRCChannel(channels.CommChannel):
 
     def receive(self) -> str:
         return getLastMessage()
+
+    def get_context_identity(self) -> str:
+        return getContextIdentity()
 
     def send(self, message: str) -> None:
         send_message(message)

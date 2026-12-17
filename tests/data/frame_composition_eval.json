@@ -58,5 +58,41 @@
     "query": {"goalID": "g1", "intent": "forecast", "outcome": "daily forecast", "scope": "Addis Ababa", "entities": ["Addis Ababa"], "projectID": "weather", "source": "UserDirective", "mode": "Fast"},
     "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "daily forecast", "scope": "Addis Ababa", "entities": ["Addis Ababa"], "projectID": "weather", "status": "Completed", "source": "UserDirective", "mode": "Fast"},
     "relation": "FollowUp", "action": "CreateSeparateFrame", "evidence": "matching specification but candidate is completed"
+  },
+  {
+    "id": "realistic-weather-follow-on-is-related-but-separate",
+    "query": {"goalID": "g4", "intent": "recommend", "outcome": "recommend suitable clothing", "scope": "today in Addis Ababa", "entities": ["clothing", "Addis Ababa"], "projectID": "weather-assistant", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "provide today's weather forecast", "scope": "Addis Ababa", "entities": ["Addis Ababa", "weather"], "projectID": "weather-assistant", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": "RelatedButSeparate", "action": "CreateSeparateFrame", "evidence": "a plausible conversational follow-on has a distinct intent and outcome; shared project does not authorize frame reuse"
+  },
+  {
+    "id": "paraphrase-with-explicit-continuation",
+    "query": {"goalID": "g1", "continuationOfGoalID": "g1", "intent": "forecast", "outcome": "tell me whether it will rain this afternoon", "scope": "Addis Ababa today", "entities": ["rain", "Addis Ababa"], "projectID": "weather", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "intent": "forecast", "outcome": "provide today's weather forecast", "scope": "Addis Ababa", "entities": ["weather", "Addis Ababa"], "projectID": "weather", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": "ContinuationOf", "action": "ReuseExistingFrame", "evidence": "paraphrasing is accepted as a continuation only because a trusted structured goal ID explicitly links it"
+  },
+  {
+    "id": "generic-follow-up-does-not-hijack-current-frame",
+    "query": {"frameID": "g5", "goal": "Can you do that too?", "deliverable": "Can you do that too?", "intent": "Unspecified", "outcome": "Can you do that too?", "scope": "", "entities": [], "projectID": "", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f1", "goalID": "g1", "goal": "prepare the monthly invoice report", "intent": "implement", "outcome": "prepare the monthly invoice report", "scope": "finance", "entities": ["invoice"], "projectID": "billing", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": null, "action": "CreateSeparateFrame", "evidence": "a deictic message with no explicit reference or anchors is too ambiguous to route"
+  },
+  {
+    "id": "same-domain-but-different-project-remains-separate",
+    "query": {"goalID": "g6", "intent": "debug", "outcome": "fix failed password reset emails", "scope": "identity service", "entities": ["password reset", "email"], "projectID": "identity", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f7", "goalID": "g7", "intent": "implement", "outcome": "add invoice email notifications", "scope": "billing service", "entities": ["invoice", "email"], "projectID": "billing", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": null, "action": "CreateSeparateFrame", "evidence": "shared generic entity does not override conflicting explicit project and scope"
+  },
+  {
+    "id": "same-outcome-with-different-scope-does-not-reuse",
+    "query": {"goalID": "g8", "intent": "implement", "outcome": "generate a weekly sales report", "scope": "North region", "entities": ["sales report"], "projectID": "sales", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f9", "goalID": "g9", "intent": "implement", "outcome": "generate a weekly sales report", "scope": "South region", "entities": ["sales report"], "projectID": "sales", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": "RelatedButSeparate", "action": "CreateSeparateFrame", "evidence": "same report wording with incompatible geographic scopes is not a duplicate"
+  },
+  {
+    "id": "similar-code-error-in-different-repositories",
+    "query": {"goalID": "g10", "intent": "debug", "outcome": "resolve HTTP 500 in checkout endpoint", "scope": "mobile checkout", "entities": ["HTTP 500", "checkout"], "projectID": "mobile-app", "source": "UserDirective", "mode": "Fast"},
+    "candidate": {"frameID": "f11", "goalID": "g11", "intent": "debug", "outcome": "resolve HTTP 500 in checkout endpoint", "scope": "web checkout", "entities": ["HTTP 500", "checkout"], "projectID": "web-store", "status": "Active", "source": "UserDirective", "mode": "Fast"},
+    "relation": null, "action": "CreateSeparateFrame", "evidence": "identical error wording is insufficient when repository/project identity conflicts"
   }
 ]

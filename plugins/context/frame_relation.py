@@ -150,6 +150,11 @@ def _compact(x: Any, limit: int = 900) -> str:
     return s if len(s) <= limit else s[:limit - 16] + "...<truncated>"
 
 
+def _owner_id(value: Any) -> str:
+    owner = _compact(value, 128)
+    return "" if owner in {"", "()"} else owner
+
+
 def _sym(x: Any, default: str = "UNKNOWN") -> str:
     s = _strip_outer_quotes(x)
     s = re.sub(r"[^A-Za-z0-9_\-:.]", "", s)
@@ -214,6 +219,7 @@ def _parse_frame_sketches(compact_frames_repr: str) -> list[dict[str, Any]]:
                 _first_field(expr, ["continuationOfGoalID", "continuation-of-goalID"], ""),
                 default="",
             ),
+            "ownerID": _owner_id(_first_field(expr, ["ownerID", "owner-id"], "")),
         })
 
     # Persistent frames keep their structured Goal in the goal namespace. The
@@ -236,6 +242,7 @@ def _parse_frame_sketches(compact_frames_repr: str) -> list[dict[str, Any]]:
                 default="",
             ),
             "dependencies": _first_field(expr, ["dependencies"], "()"),
+            "ownerID": _owner_id(_first_field(expr, ["ownerID", "owner-id"], "")),
         }
     for expr in _find_exprs_with_head(str(compact_frames_repr), "GoalSpec"):
         frame_id = _sym(_first_field(expr, ["frameID"], ""), default="")
@@ -308,6 +315,7 @@ def _frame_metadata(frame: dict[str, Any], provider: str, content_hash: str) -> 
         "parentGoalID": frame["parentGoalID"],
         "continuationOfGoalID": frame["continuationOfGoalID"],
         "dependencies": frame["dependencies"],
+        "ownerID": frame.get("ownerID", ""),
         "embeddingProvider": provider,
         "contentHash": content_hash,
     }
@@ -462,6 +470,12 @@ def _upsert_changed_frames(frames: list[dict[str, Any]], provider: str) -> dict[
     provider = _provider_name(provider)
     collection = _get_collection(provider)
 
+    # Frames created outside a trusted channel context are not eligible for
+    # cross-turn indexing; silently omit them instead of sharing an empty scope.
+    frames = [f for f in frames if str(f.get("ownerID", "")).strip()]
+    if not frames:
+        return {}
+
     ids = [f["frameID"] for f in frames if f["frameID"] != "UNKNOWN"]
     old_hashes = _existing_hashes(collection, ids)
 
@@ -474,7 +488,9 @@ def _upsert_changed_frames(frames: list[dict[str, Any]], provider: str) -> dict[
         if not fid or fid == "UNKNOWN":
             continue
         doc = _frame_document(frame)
-        content_hash = _hash_text(f"{provider}:{FRAME_EMBED_MODEL}:{doc}")
+        content_hash = _hash_text(
+            f"{provider}:{FRAME_EMBED_MODEL}:{doc}:owner:{frame.get('ownerID', '')}"
+        )
         if old_hashes.get(fid) == content_hash:
             continue
         changed_frames.append(frame)
@@ -511,7 +527,8 @@ def _upsert_changed_frames(frames: list[dict[str, Any]], provider: str) -> dict[
 
 
 def _search_top_k(query_frame: dict[str, Any], query_embedding: list[float], provider: str, top_k: int) -> list[dict[str, Any]]:
-    if not query_embedding:
+    owner_id = str(query_frame.get("ownerID", "")).strip()
+    if not query_embedding or not owner_id:
         return []
 
     collection = _get_collection(provider)
@@ -521,6 +538,7 @@ def _search_top_k(query_frame: dict[str, Any], query_embedding: list[float], pro
     result = collection.query(
         query_embeddings=[query_embedding],
         n_results=max(1, int(top_k) + 1),
+        where={"ownerID": owner_id},
         include=["documents", "metadatas", "distances"],
     )
 
@@ -532,6 +550,8 @@ def _search_top_k(query_frame: dict[str, Any], query_embedding: list[float], pro
     hits: list[dict[str, Any]] = []
     for hit_id, doc, meta, distance in zip(ids, docs, metas, distances):
         if hit_id == query_frame["frameID"]:
+            continue
+        if str((meta or {}).get("ownerID", "")).strip() != owner_id:
             continue
         hits.append({
             "frameID": str(hit_id),
@@ -546,6 +566,9 @@ def _search_top_k(query_frame: dict[str, Any], query_embedding: list[float], pro
 
 def _search_explicit_goal_targets(query_frame: dict[str, Any], provider: str) -> list[dict[str, Any]]:
     """Fetch explicitly referenced frames independently of embedding rank."""
+    owner_id = str(query_frame.get("ownerID", "")).strip()
+    if not owner_id:
+        return []
     frame_ids = {
         _known_frame_id(query_frame.get("parentID")),
         _known_frame_id(query_frame.get("parentFrameID")),
@@ -572,10 +595,13 @@ def _search_explicit_goal_targets(query_frame: dict[str, Any], provider: str) ->
         ):
             if frame_id == own_id:
                 continue
+            metadata = metadata or {}
+            if str(metadata.get("ownerID", "")).strip() != owner_id:
+                continue
             hits_by_id[str(frame_id)] = {
                 "frameID": str(frame_id),
                 "document": document or "",
-                "metadata": metadata or {},
+                "metadata": metadata,
                 "distance": 0.0,
             }
 
@@ -645,7 +671,7 @@ def _candidate_frame_fields(hit: dict[str, Any]) -> dict[str, str]:
 
 
 def cfv2_update_goal_spec(frame_id_repr: str, spec_repr: str, embedding_provider_repr: str = "Local") -> str:
-    """Normalize a structured spec and return its S-expression for MeTTa storage."""
+    """Normalize local fields; relationship IDs remain composer-owned."""
     frame_id = _known_frame_id(frame_id_repr)
     if not frame_id:
         return "(GoalSpecUpdate InvalidFrameID ())"
@@ -656,12 +682,8 @@ def cfv2_update_goal_spec(frame_id_repr: str, spec_repr: str, embedding_provider
         return "(GoalSpecUpdate MissingOutcome ())"
     if len(spec["outcome"]) > 900 or len(spec["scope"]) > 400:
         return "(GoalSpecUpdate FieldTooLong ())"
-    if spec["dependencies"]:
-        cycle_check = _goal_dependency_cycle(frame_id, spec["dependencies"], _provider_name(embedding_provider_repr))
-        if cycle_check is None:
-            return "(GoalSpecUpdate DependencyCheckUnavailable ())"
-        if cycle_check:
-            return "(GoalSpecUpdate DependencyCycle ())"
+    if spec["parentGoalID"] or spec["continuationOfGoalID"] or spec["dependencies"]:
+        return "(GoalSpecUpdate RelationalFieldsAreComposerOwned ())"
     return _goal_spec_to_sexpr(spec)
 
 
@@ -969,8 +991,8 @@ def _dependency_ids(value: Any) -> set[str]:
 def _classify_relations(query_frame: dict[str, Any], hits: list[dict[str, Any]], relation_classes: list[str]) -> list[dict[str, Any]]:
     """Classify retrieved candidates using explicit frame-algebra rules.
 
-    Similarity search supplies candidates only. The classifier uses exact goal
-    matches, explicit parent links, and deterministic goal-term set relations.
+    Similarity search supplies candidates only. Rules use explicit links,
+    compatible structured goal fields, and exact normalized outcome matches.
     Candidates without those signals are left unclassified.
     """
     if not hits:
@@ -1025,7 +1047,7 @@ def cfv2_compose_frame_relations(
     query_frame_id_repr: str,
     relation_classes_repr: str,
     embedding_provider_repr: str = "OpenAI",
-    top_k: int = 5,
+    top_k: int = 20,
 ) -> str:
     """
     Args:
@@ -1044,7 +1066,7 @@ def cfv2_compose_frame_relations(
             OpenAI or Local. Local calls lib_llm_ext.useLocalEmbedding.
 
         top_k:
-            retrieved candidate count.
+            retrieved candidate count (20 by default to reduce shortlist misses).
 
     Returns:
         String S-expression:

@@ -62,6 +62,10 @@ class CommChannel:
         """Receive message from the communication channel"""
         raise NotImplementedError()
 
+    def get_context_identity(self) -> str:
+        """Return an unambiguous identity for the last received batch, if known."""
+        return ""
+
     def send(self, message: str) -> None:
         """Send message via the communication channel"""
         raise NotImplementedError()
@@ -80,6 +84,7 @@ def registerCommChannel(id: str, channel: CommChannel) -> None:
 
 _commchannel: CommChannel = None
 _commchannel_id = ""
+_last_context_identity = ""
 
 def commChannelStart(commchannel):
     """Select and start one of the communication channels registered by
@@ -95,11 +100,30 @@ def commChannelStart(commchannel):
 
 def commChannelReceive():
     """Receive message from selected communication channel"""
-    global _commchannel
-    messages = _commchannel.receive().split(" | ")
+    global _commchannel, _last_context_identity
+    received = _commchannel.receive()
+    identity_getter = getattr(_commchannel, "get_context_identity", None)
+    _last_context_identity = str(identity_getter() or "") if callable(identity_getter) else ""
+    messages = received.split(" | ")
     return " | ".join(
         message for message in messages if not handle_control_message(message)
     )
+
+
+def commChannelContextIdentity():
+    """Return trusted owner/conversation identity for the last received batch."""
+    return _last_context_identity
+
+
+def context_identity_key(channel: str, conversation: str, owner: str) -> str:
+    """Create a non-reversible stable key from trusted channel metadata."""
+    import hashlib
+
+    parts = [str(value or "").strip() for value in (channel, conversation, owner)]
+    if not all(parts):
+        return ""
+    digest = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+    return f"{parts[0].lower()}:{digest}"
 
 def commChannelSend(message):
     """Send message via selected communication channel"""

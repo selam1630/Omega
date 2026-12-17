@@ -55,6 +55,9 @@ def load_telegram(monkeypatch, auth_enabled=True):
     channels = types.ModuleType("channels")
     channels.CommChannel = type("CommChannel", (), {"__init__": lambda self: None})
     channels.registerCommChannel = lambda *_args: None
+    channels.context_identity_key = lambda channel, conversation, owner: (
+        f"{channel}:{conversation}:{owner}"
+    )
     monkeypatch.setitem(sys.modules, "channels", channels)
     monkeypatch.syspath_prepend(str(REPO_ROOT))
     monkeypatch.syspath_prepend(str(CHANNELS_DIRECTORY))
@@ -102,6 +105,28 @@ def test_identical_messages_from_different_chats_are_processed(monkeypatch):
     assert telegram.getLastMessage() == "[101] [21] same message"
     assert telegram.getLastMessage() == "[-202] [22] same message"
     assert telegram.getLastMessage() == ""
+
+
+def test_telegram_context_identity_includes_conversation_and_owner(monkeypatch):
+    telegram = load_telegram(monkeypatch)
+    telegram._owner_id = "owner-1"
+    telegram._authorized_groups = {"group-1", "group-2"}
+
+    identities = []
+    for chat_id, message_id in (("group-1", 31), ("group-2", 32)):
+        telegram._process_update({
+            "message": {
+                "chat": {"id": chat_id, "type": "supergroup"},
+                "from": {"id": "member-9", "username": "member"},
+                "message_id": message_id,
+                "text": "continue the task",
+            }
+        })
+        assert telegram.getLastMessage().startswith(f"[{chat_id}] ")
+        identity = telegram.getContextIdentity()
+        assert identity.startswith("telegram:")
+        identities.append(identity)
+    assert identities[0] != identities[1]
 
 
 def test_failed_delivery_retains_the_original_chat(monkeypatch):

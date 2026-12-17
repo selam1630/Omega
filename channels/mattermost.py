@@ -17,6 +17,8 @@ _running = False
 _ws = None
 _ws_lock = threading.Lock()
 _last_message = ""
+_context_identities = set()
+_last_context_identity = ""
 _msg_lock = threading.Lock()
 _connected = False
 _auth_lock = threading.Lock()
@@ -37,20 +39,31 @@ def _get_bot_user_id():
     )
     return r.json()["id"]
 
-def _set_last(msg):
+def _set_last(msg, context_identity=""):
     global _last_message
     with _msg_lock:
+        if context_identity:
+            _context_identities.add(str(context_identity))
         if _last_message == "":
             _last_message = msg
         else:
             _last_message = _last_message + " | " + msg
 
 def getLastMessage():
-    global _last_message
+    global _last_message, _last_context_identity
     with _msg_lock:
         tmp = _last_message
         _last_message = ""
+        _last_context_identity = (
+            next(iter(_context_identities)) if len(_context_identities) == 1 else ""
+        )
+        _context_identities.clear()
         return tmp
+
+
+def getContextIdentity():
+    with _msg_lock:
+        return _last_context_identity
 
 def _parse_auth_candidate(msg):
     text = msg.strip()
@@ -157,7 +170,8 @@ def _ws_session():
                     state = _is_allowed_message(user_id, message)
                     if state == "allow":
                         name = _get_display_name(user_id)
-                        _set_last(f"{name}: {message}")
+                        identity = channels.context_identity_key("mattermost", CHANNEL_ID, user_id)
+                        _set_last(f"{name}: {message}", identity)
                     elif state == "auth_bound":
                         name = _get_display_name(user_id)
                         send_message(f"Authentication successful for {name}.")
@@ -240,6 +254,9 @@ class MattermostChannel(channels.CommChannel):
 
     def receive(self) -> str:
         return getLastMessage()
+
+    def get_context_identity(self) -> str:
+        return getContextIdentity()
 
     def send(self, message: str) -> None:
         send_message(message)

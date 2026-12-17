@@ -1,4 +1,5 @@
 import json
+import hashlib
 import os
 import re
 import threading
@@ -18,6 +19,7 @@ _running = False
 _msg_lock = threading.Lock()
 _state_lock = threading.Lock()
 _inbox = deque()
+_last_context_identity = ""
 _default_chat_id = ""
 _outbox = PendingMessages()
 _deferred_default_outbox = PendingMessages()
@@ -43,23 +45,31 @@ _ROUTED_MESSAGE_RE = re.compile(
 _TARGET_ONLY_MESSAGE_RE = re.compile(r"^\s*\[(-?\d+)\]\s*(.*)$", re.DOTALL)
 
 
-def _enqueue_message(msg, chat_id, reply_to_id=None):
+def _enqueue_message(msg, chat_id, reply_to_id=None, context_identity=""):
     with _msg_lock:
         _inbox.append(
             (
                 str(chat_id),
                 str(reply_to_id) if reply_to_id is not None else "",
                 str(msg),
+                str(context_identity or ""),
             )
         )
 
 
 def getLastMessage():
+    global _last_context_identity
     with _msg_lock:
         if not _inbox:
+            _last_context_identity = ""
             return ""
-        chat_id, reply_to_id, message = _inbox.popleft()
+        chat_id, reply_to_id, message, _last_context_identity = _inbox.popleft()
     return f"[{chat_id}] [{reply_to_id}] {message}"
+
+
+def getContextIdentity():
+    with _msg_lock:
+        return _last_context_identity
 
 
 def _ready_to_send():
@@ -407,7 +417,10 @@ def _process_update(update):
 
     if state == "allow":
         _flush_deferred_default_outbox()
-        _enqueue_message(f"{display_name}: {text}", chat_id, message_id)
+        owner_id = str(_owner_id or user_id)
+        identity_source = f"telegram:{chat_id}:{owner_id}"
+        context_identity = "telegram:" + hashlib.sha256(identity_source.encode("utf-8")).hexdigest()
+        _enqueue_message(f"{display_name}: {text}", chat_id, message_id, context_identity)
     elif state == "auth_bound":
         send_message(
             f"Authentication successful. {display_name} is now the bot owner. "
@@ -544,6 +557,9 @@ class TelegramChannel(channels.CommChannel):
 
     def receive(self) -> str:
         return getLastMessage()
+
+    def get_context_identity(self) -> str:
+        return getContextIdentity()
 
     def send(self, message: str) -> None:
         send_message(message)

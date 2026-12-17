@@ -20,6 +20,7 @@ The `Goal` atom carries:
 | `continuationOfGoalID` | Explicit goal continued by this request | `GoalWeatherDaily` |
 | `dependencies` | Goal IDs required before this goal can finish | `(GoalCollectData)` |
 | `success-criteria` | Observable completion conditions | `(ForecastAvailable)` |
+| `ownerID` | Hashed channel, conversation, and owner identity used to scope retrieval | `telegram:<digest>` |
 
 The frame still carries its frame ID, parent frame ID, source, mode, and
 status. Those fields constrain which candidates may be reused. Goal IDs and
@@ -40,32 +41,43 @@ dependency IDs are symbolic references; descriptions remain readable text.
 The current user-message path performs deterministic local extraction without
 an LLM call: it tags a small set of intents, keeps the normalized message as
 the outcome, and extracts paths, URLs, explicit Frame/Goal IDs, and error codes
-as entities. A matched path or URL can supply scope/project. The current
-MeTTa bridge can supply the configured adapter name as fallback scope, but it
-does not yet supply a concrete user or conversation ID. It never guesses
-parent, continuation, or dependency IDs. Candidate embeddings are retrieval hints only: free-text
+as entities. A matched path or URL can supply scope/project. Trusted channel
+adapters attach a hashed conversation/owner identity to each frame; Chroma
+candidate lookup requires an exact owner match. Mixed or unidentified batches
+fail closed and are not indexed for cross-turn composition. WebSocket messages
+currently lack a user/conversation identity in their protocol, so those frames
+cannot use cross-turn candidate composition until the protocol supplies one.
+The extractor never guesses parent, continuation, or dependency IDs. Candidate embeddings are retrieval hints only: free-text
 overlap cannot authorize reuse or child creation, so uncertain requests remain
 separate.
 
 For complex work, the agent can call `update-goal-spec` to add explicit local
 goal details to the focused frame; that reindexes the frame and refreshes its
-symbolic relations and rejects dependency updates that would introduce a cycle
-in the indexed goal graph. `new-autonomous-goal` and `new-subgoal` accept structured
+symbolic relations. The update command rejects parent, continuation, and
+dependency IDs because those are composer-owned outputs. `new-autonomous-goal`
+and `new-subgoal` accept structured
 goal specs for goals the agent already understands. The subgoal command checks
 for an active, compatible parent before creating the child. Relationship IDs
-must come from inspected frame data, never a guess. These are conservative
+must come from inspected frame data, never a guess. Ambiguous paraphrases stay
+separate unless an explicit trusted relationship or complete matching
+structured specification supports reuse. Embedding retrieval now considers up
+to 20 candidates (rather than 5), but retrieval is still bounded and an
+eligible frame outside that shortlist may be missed. These are conservative
 initial rules and still need evaluation with mentor-reviewed examples before
-they are treated as production routing. Per-user/channel ownership filtering
-remains separate; the shared frame index does not isolate candidates by
-conversation owner.
+they are treated as production routing.
 
 ## Evaluation examples
 
 `tests/data/frame_composition_eval.json` is a reviewable labeled set. Each row
 contains an incoming goal spec, a candidate goal spec, the expected relation,
 the expected frame action, and the evidence supporting that label. It covers
-duplicates, continuations, child goals, explicit dependencies, same-project
-independence, misleading shared words, and completed candidates.
+duplicates, explicit continuations, child goals, explicit dependencies,
+same-project independence, misleading shared words, paraphrases, vague
+follow-ups, conflicting project/scope fields, and completed candidates. The
+additional realistic cases are still synthetic and need validation against
+mentor-provided conversations.
+Python checks also verify that candidate search is owner-scoped and refuses
+unidentified queries; owner isolation is enforced before symbolic rules run.
 
 Run the Python examples with:
 

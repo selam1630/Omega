@@ -140,7 +140,8 @@ def test_goal_atoms_are_joined_to_frame_sketches(relations):
         '(Goal (goalID G1) (frameID F1) (intent forecast) '
         '(outcome "daily forecast") (scope "Addis Ababa") '
         '(entities (Addis-Ababa)) (projectID WeatherProject) '
-        '(parentGoalID ()) (continuationOfGoalID ()) (dependencies ()))'
+        '(parentGoalID ()) (continuationOfGoalID ()) (dependencies ()) '
+        '(ownerID "telegram:owner-a"))'
     )
 
     assert frames[0]["goalID"] == "G1"
@@ -148,6 +149,7 @@ def test_goal_atoms_are_joined_to_frame_sketches(relations):
     assert frames[0]["outcome"] == "daily forecast"
     assert frames[0]["scope"] == "Addis Ababa"
     assert frames[0]["projectID"] == "WeatherProject"
+    assert frames[0]["ownerID"] == "telegram:owner-a"
 
 
 @pytest.mark.parametrize(
@@ -193,6 +195,17 @@ def test_structured_goal_update_validation(relations):
     assert relations.cfv2_update_goal_spec("FrameA", "(GoalSpec (intent Unspecified))").startswith(
         "(GoalSpecUpdate InvalidIntent"
     )
+    for relationship_field, value in (
+        ("parentGoalID", "GoalParent"),
+        ("continuationOfGoalID", "GoalParent"),
+        ("dependencies", "(GoalParent)"),
+    ):
+        relationship_update = valid.replace(
+            f"({relationship_field} ())", f"({relationship_field} {value})"
+        )
+        assert relations.cfv2_update_goal_spec("FrameA", relationship_update).startswith(
+            "(GoalSpecUpdate RelationalFieldsAreComposerOwned"
+        )
 
 
 def test_structured_goal_commands_require_fields_and_subgoal_parent(relations):
@@ -229,6 +242,10 @@ def test_channel_is_only_a_fallback_scope_not_a_relation_id(relations):
     assert spec["continuationOfGoalID"] == ""
 
 
+def test_composition_default_candidate_shortlist_is_twenty(relations):
+    assert relations.cfv2_compose_frame_relations.__defaults__[-1] == 20
+
+
 def test_explicit_goal_lookup_does_not_depend_on_embedding_rank(relations, monkeypatch):
     class Collection:
         def get(self, *, where=None, ids=None, include=None):
@@ -236,14 +253,43 @@ def test_explicit_goal_lookup_does_not_depend_on_embedding_rank(relations, monke
             return {
                 "ids": ["ParentFrame"],
                 "documents": ["(Frame (frameID ParentFrame) (deliverable parent goal))"],
-                "metadatas": [{"goalID": "GoalParent", "status": "Active"}],
+                "metadatas": [{"goalID": "GoalParent", "status": "Active", "ownerID": "telegram:owner-a"}],
             }
 
     monkeypatch.setattr(relations, "_get_collection", lambda provider: Collection())
     hits = relations._search_explicit_goal_targets(
-        {"frameID": "ChildFrame", "parentGoalID": "GoalParent"}, "Local"
+        {"frameID": "ChildFrame", "parentGoalID": "GoalParent", "ownerID": "telegram:owner-a"}, "Local"
     )
     assert [hit["frameID"] for hit in hits] == ["ParentFrame"]
+
+
+def test_frame_candidates_are_scoped_to_matching_owner(relations, monkeypatch):
+    class Collection:
+        def count(self):
+            return 2
+
+        def query(self, **kwargs):
+            assert kwargs["where"] == {"ownerID": "telegram:owner-a"}
+            return {
+                "ids": [["SameWordsOtherOwner", "SameOwner"]],
+                "documents": [["other", "mine"]],
+                "metadatas": [[
+                    {"ownerID": "telegram:owner-b"},
+                    {"ownerID": "telegram:owner-a"},
+                ]],
+                "distances": [[0.01, 0.2]],
+            }
+
+    monkeypatch.setattr(relations, "_get_collection", lambda _provider: Collection())
+    hits = relations._search_top_k(
+        {"frameID": "Query", "ownerID": "telegram:owner-a"}, [0.1], "Local", 20
+    )
+    assert [hit["frameID"] for hit in hits] == ["SameOwner"]
+
+
+def test_unscoped_query_does_not_retrieve_shared_candidates(relations, monkeypatch):
+    monkeypatch.setattr(relations, "_get_collection", lambda *_: pytest.fail("must fail closed"))
+    assert relations._search_top_k({"frameID": "Query"}, [0.1], "Local", 20) == []
 
 
 def test_dependency_updates_reject_cycles(relations, monkeypatch):
@@ -366,7 +412,7 @@ def test_admitted_frame_can_be_indexed_separately(relations, monkeypatch):
     result = relations.cfv2_index_frame(
         '(Frame (frameID Admitted) (parent-frameID Parent) (source UserDirective) '
         '(status Active) (frame-mode Fast) (deliverables ("weather forecast")) '
-        '(results ()))',
+        '(results ())) (Goal (frameID Admitted) (ownerID "telegram:owner-a"))',
         "Local",
     )
 

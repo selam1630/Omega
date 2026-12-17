@@ -6,6 +6,9 @@
 (= (cfv2ModeFast) Fast)
 (= (cfv2ModeSlow) Slow)
 
+;; Semantic search only retrieves candidates; symbolic rules make decisions.
+(= (cfv2FrameRelationCandidateLimit) 20)
+
 (= (cfv2StatusActive) Active)
 (= (cfv2StatusFocused) Focused)
 (= (cfv2StatusSuspended) Suspended)
@@ -100,6 +103,9 @@
       (py-call
          (frame_relation.cfv2_extract_goal_baseline
             (repr $message) "" (repr (commchannel))))))
+
+(= (cfv2-current-context-owner-id)
+   (py-call (channels.commChannelContextIdentity)))
 
 (= (cfv2-normalize-goal-spec $frameID $spec)
    (sread
@@ -213,7 +219,8 @@
       (success-criteria $criteria)
       (created-at (cfv2-now))
       (completed-at ())
-      (completion-summary ())))
+      (completion-summary ())
+      (ownerID (cfv2-current-context-owner-id))))
 
 (= (cfv2-make-goal $goalID $frameID $subFrameID $parentFrameID $description $source $priority $criteria)
    (cfv2-make-goal $goalID $frameID $subFrameID $parentFrameID $description $source $priority $criteria
@@ -849,7 +856,7 @@
                 SameFailureCluster RelatedButSeparate Unrelated))
 
 ;; Embeddings retrieve candidates; frame_relation applies symbolic goal/parent rules.
-;; TODO: Add a hyperparameter config since K is set to 5 by default.
+;; Embedding search retrieves a broader shortlist; symbolic rules still decide.
 (= (cfv2-index-frame-sketch $frame)
    (let* (($goalNamespace (cfv2-frame-goal-namespace $frame))
           ($goal (car-atom (get-state $goalNamespace))))
@@ -866,7 +873,7 @@
             (repr $queryFrameID)
             (repr (cfv2-relation-types))
             (repr (embeddingprovider))
-            5))))
+            (cfv2FrameRelationCandidateLimit)))))
 
 (= (cfv2-update-current-goal-spec $spec)
    (let* (($frameID (get-state &cfv2-current-frame-id))
@@ -889,19 +896,45 @@
             $oldIntent $oldOutcome $oldScope $oldEntities $oldProject
             $oldParent $oldContinuation $oldDependencies
             (success-criteria $criteria) (created-at $createdAt)
-            (completed-at $completedAt) (completion-summary $completionSummary))
+            (completed-at $completedAt) (completion-summary $completionSummary)
+            (ownerID $ownerID))
       (GoalSpec (intent $intent) (outcome $outcome) (scope $scope)
                 (entities $entities) (projectID $projectID)
-                (parentGoalID $parentGoalID) (continuationOfGoalID $continuationOfGoalID)
-                (dependencies $dependencies)))
+                (parentGoalID $newParent) (continuationOfGoalID $newContinuation)
+                (dependencies $newDependencies)))
    (Goal (goalID $goalID) (frameID $frameID) (sub-frameID $subFrameID)
       (parent-frameID $parentFrameID) (description $description)
       (status $status) (source $source) (priority $priority)
       (intent $intent) (outcome $outcome) (scope $scope) (entities $entities)
-      (projectID $projectID) (parentGoalID $parentGoalID)
-      (continuationOfGoalID $continuationOfGoalID) (dependencies $dependencies)
+      (projectID $projectID) (parentGoalID $oldParent)
+      (continuationOfGoalID $oldContinuation) (dependencies $oldDependencies)
       (success-criteria $criteria) (created-at $createdAt)
-      (completed-at $completedAt) (completion-summary $completionSummary)))
+      (completed-at $completedAt) (completion-summary $completionSummary)
+      (ownerID $ownerID)))
+
+;; Legacy Goal atoms predate owner metadata. Keep them editable, but leave them
+;; unowned so they cannot enter cross-conversation candidate search.
+(= (cfv2-replace-goal-fields
+      (Goal (goalID $goalID) (frameID $frameID) (sub-frameID $subFrameID)
+            (parent-frameID $parentFrameID) (description $description)
+            (status $status) (source $source) (priority $priority)
+            $oldIntent $oldOutcome $oldScope $oldEntities $oldProject
+            $oldParent $oldContinuation $oldDependencies
+            (success-criteria $criteria) (created-at $createdAt)
+            (completed-at $completedAt) (completion-summary $completionSummary))
+      (GoalSpec (intent $intent) (outcome $outcome) (scope $scope)
+                (entities $entities) (projectID $projectID)
+                (parentGoalID $newParent) (continuationOfGoalID $newContinuation)
+                (dependencies $newDependencies)))
+   (Goal (goalID $goalID) (frameID $frameID) (sub-frameID $subFrameID)
+      (parent-frameID $parentFrameID) (description $description)
+      (status $status) (source $source) (priority $priority)
+      (intent $intent) (outcome $outcome) (scope $scope) (entities $entities)
+      (projectID $projectID) (parentGoalID $oldParent)
+      (continuationOfGoalID $oldContinuation) (dependencies $oldDependencies)
+      (success-criteria $criteria) (created-at $createdAt)
+      (completed-at $completedAt) (completion-summary $completionSummary)
+      (ownerID ())))
 
 (= (cfv2-reindex-current-frame)
    (let* (($frameID (get-state &cfv2-current-frame-id))
